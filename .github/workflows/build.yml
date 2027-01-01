@@ -1,0 +1,44 @@
+name: Build and Test StarDockBN
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-windows-x64:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install llvm-mingw (UCRT x86_64)
+        shell: pwsh
+        run: |
+          $url = "https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/llvm-mingw-20261215-ucrt-x86_64.zip"
+          curl.exe -fL -o llvm-mingw.zip $url
+          tar.exe -xf llvm-mingw.zip -C $env:RUNNER_TEMP
+          $bin = (Get-ChildItem "$env:RUNNER_TEMP\llvm-mingw-*" -Directory | Select-Object -First 1).FullName + "\bin"
+          "$bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Run unit tests
+        shell: pwsh
+        working-directory: source
+        run: |
+          x86_64-w64-mingw32-clang++ -std=c++17 -Wall -Wextra -Wpedantic -fno-exceptions -fno-rtti tests.cpp -o tests.exe
+          .\tests.exe
+
+      - name: Build StarDockBN.exe
+        shell: cmd
+        working-directory: source
+        run: build.cmd
+
+      - name: Upload StarDockBN artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: StarDockBN-Windows-x64
+          path: |
+            StarDockBN.exe
+            星渡-使用说明.txt

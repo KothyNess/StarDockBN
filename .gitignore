@@ -1,0 +1,19 @@
+# Build outputs
+*.o
+*.res.o
+*.obj
+*.pdb
+*.exe
+build/
+dist/
+
+# Editor / IDE
+.vscode/
+.idea/
+*.user
+*.suo
+
+# OS junk
+Thumbs.db
+Desktop.ini
+.DS_Store

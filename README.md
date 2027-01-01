@@ -1,0 +1,76 @@
+# StarDockBN · 星渡战网账号侧栏
+
+轻量级原生 Windows 战网桌面伴侣与多账号跨区切换工具（C++17 / Win32 / GDI+ / DPAPI），单文件约 420 KB，零第三方运行时依赖。
+
+## 主要特性
+
+- **桌面小浮框 + 60 FPS 磁吸吸附动画**：
+  - 战网未打开或最小化到托盘时，在桌面显示可拖动的「打开战网」小浮框（可随时在托盘勾选开关，全屏游戏/视频时自动避让）。
+  - 战网启动后，浮框自动滑行并变形吸附至战网客户端一侧，展开为完整的「我的账号」侧栏。
+- **非聚焦常显与智能贴边**：
+  - 只要战网窗口在屏幕上可见（即使未聚焦），侧栏始终紧贴战网保持显示；同时精准对齐战网 Z 序，不强行挡住覆盖其上的游戏或全屏应用。
+  - 默认贴在战网右侧，靠右放不下时自动贴到左侧，战网最大化时自动收拢为窄标签。
+- **完整登录态快照与一键免密跨区切号**：
+  - 支持 **国服 (CN) / 亚洲 (KR) / 美洲 (US) / 欧洲 (EU)** 四个区服筛选与跨区无缝切换。
+  - 切号时自动备份当前活跃账号最新登录态 → 自动退出全部战网与 Agent 进程（无需手动退托盘）→ 原子恢复目标账号配置、本地状态与认证快照 → 自动重新拉起战网。
+- **登录新号 & 本地数据导入**：
+  - 一键清空当前会话并打开指定区服的全新登录页，登录后即可保存采集。
+  - 支持只读导入本机已有的常见账号快照目录、通用 JSON 账号清单、配置备份目录及星渡本地备份，认证信息自动用 Windows DPAPI 重新加密。
+- **首次启动引导与托盘快捷操作**：
+  - 首次启动自动弹出同风格使用说明对话框（可随时在托盘「使用说明」再次查看）。
+  - 托盘右键支持启动战网、快速切号、切区登录新号、导入本地数据、浮框开关与开机自启。
+
+## 安全与隐私说明
+
+- 所有账号列表（`%LOCALAPPDATA%\StarDockBN\profiles.dat`）及每个账号的认证注册表快照（`sessions\<id>\Registry\auth.dat`）均通过当前 Windows 用户的 **DPAPI (`CryptProtectData`)** 加密保护，不存储明文密码。
+- 清空本地状态与认证前，会在 `%LOCALAPPDATA%\StarDockBN\backups` 自动保留最近 5 份滚动备份。
+- 导入外部本地数据时仅执行只读拷贝，且注册表导入严格限制在 `Software\Blizzard Entertainment\Battle.net\*` 路径下。
+
+## 目录结构
+
+```text
+.
+├── .github/workflows/build.yml   # GitHub Actions 自动构建与单测工作流
+├── source/
+│   ├── switcher.cpp              # 主程序入口、窗口吸附、动画引擎、托盘与后台工作线程
+│   ├── model.hpp                 # 账号模型、状态机、区服筛选与智能贴边定位算法
+│   ├── view.hpp                  # 侧栏、小浮框、变形帧与首次启动引导页布局
+│   ├── graphics.hpp              # GDI+ 双缓冲矢量绘制后端
+│   ├── json.hpp                  # 零异常、保序 UTF-8 JSON 解析与序列化器
+│   ├── preferences.hpp           # Battle.net.config 区服推断与跨区配置重写
+│   ├── bnet_engine.hpp           # 战网多进程关闭/启动、本地状态与 DPAPI 认证快照引擎
+│   ├── importer.hpp              # 本机常见账号数据与会话快照只读导入器
+│   ├── store.hpp                 # DPAPI 账号持久化、偏好设置与开机自启
+│   ├── tests.cpp                 # 离线单元测试（JSON、布局、命中区、迁移与状态机）
+│   ├── app.rc / app.manifest     # 程序图标、版本信息与 PerMonitorV2 DPI 清单
+│   ├── build.cmd / build.sh      # Windows / Unix 交叉编译构建脚本
+│   └── BUILD.md                  # 构建说明
+├── 星渡-使用说明.txt              # 用户使用说明
+└── LICENSE                       # MIT License
+```
+
+## 本地构建与测试
+
+### 依赖
+- [llvm-mingw](https://github.com/mstorsjo/llvm-mingw)（UCRT, `x86_64-w64-mingw32`）
+
+### Windows 构建
+将 `llvm-mingw` 的 `bin` 目录加入 `PATH`，在 `source/` 目录执行：
+
+```bat
+build.cmd
+```
+
+产物将生成在仓库根目录 `StarDockBN.exe`。
+
+### 运行单元测试
+
+```bat
+cd source
+x86_64-w64-mingw32-clang++ -std=c++17 -Wall -Wextra -Wpedantic -fno-exceptions -fno-rtti tests.cpp -o tests.exe
+tests.exe
+```
+
+## 声明
+
+本项目为非官方桌面辅助工具，与暴雪娱乐（Blizzard Entertainment）无任何关联，仅供个人学习与本地多账号管理使用。
