@@ -17,3 +17,7 @@ dist/
 Thumbs.db
 Desktop.ini
 .DS_Store
+
+# Local detailed logs
+CHANGELOG.local.md
+*.local.md

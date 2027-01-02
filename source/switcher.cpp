@@ -525,6 +525,17 @@ DWORD WINAPI workerThread(void *raw) {
             }
         }
     } else if (t->kind == OpKind::ImportAuto) {
+        // Stage 1: Scan and read-only import all existing local Battle.net account directories.
+        postProgress(t->owner, L"正在扫描本机全部账号数据…");
+        ImportSummary dirSum = importAllDiscoveredLocalDirs(t->existingAccounts);
+        std::vector<Profile> merged = std::move(dirSum.mergedAccounts);
+        int added = dirSum.added;
+        int updated = dirSum.updated;
+        int capturedSnaps = dirSum.snapshots;
+        int histAdded = 0;
+        Str activeTargetId;
+
+        // Stage 2: Also import current live Battle.net account & remembered SavedAccountNames.
         postProgress(t->owner, L"正在读取战网客户端本机账号…");
         auto savedLogins = detectBattleNetSavedLogins();
         int curRegion = detectCurrentBattleNetRegion();
@@ -532,149 +543,142 @@ DWORD WINAPI workerThread(void *raw) {
             curRegion = 0;
         }
         bool hasLive = hasLiveAuthToCapture();
-        if (!hasLive && savedLogins.empty()) {
-            res->ok = false;
-            res->message = L"未检测到战网已登录或记住的账号，请先登录战网";
-        } else {
-            std::vector<Profile> merged = t->existingAccounts;
-            int added = 0, updated = 0, capturedSnaps = 0, histAdded = 0;
-            Str activeTargetId;
 
-            auto findByLogin = [&](const Str &login) -> int {
-                if (login.empty()) {
-                    return -1;
-                }
-                Str low = lower(login);
-                for (int i = 0; i < (int)merged.size(); ++i) {
-                    if (!merged[i].login.empty() && lower(merged[i].login) == low) {
-                        return i;
-                    }
-                }
+        auto findByLogin = [&](const Str &login) -> int {
+            if (login.empty()) {
                 return -1;
+            }
+            Str low = lower(login);
+            for (int i = 0; i < (int)merged.size(); ++i) {
+                if (!merged[i].login.empty() && lower(merged[i].login) == low) {
+                    return i;
+                }
+            }
+            return -1;
+        };
+        auto makeUniqueLabel = [&](const Str &base) -> Str {
+            Str cand = sanitizeLabel(base, L"战网账号");
+            auto exists = [&](const Str &s) {
+                Str low = lower(s);
+                for (const auto &p : merged) {
+                    if (lower(p.label) == low) {
+                        return true;
+                    }
+                }
+                return false;
             };
-            auto makeUniqueLabel = [&](const Str &base) -> Str {
-                Str cand = sanitizeLabel(base, L"战网账号");
-                auto exists = [&](const Str &s) {
-                    Str low = lower(s);
-                    for (const auto &p : merged) {
-                        if (lower(p.label) == low) {
-                            return true;
-                        }
-                    }
-                    return false;
-                };
-                if (!exists(cand)) {
-                    return cand;
-                }
-                for (int k = 2; k <= 99; ++k) {
-                    Str suf = L" " + std::to_wstring(k);
-                    Str cut = cand;
-                    if (cut.size() + suf.size() > 24) {
-                        cut.resize(24 - suf.size());
-                    }
-                    if (!exists(cut + suf)) {
-                        return cut + suf;
-                    }
-                }
+            if (!exists(cand)) {
                 return cand;
-            };
-
-            // 1. Current active Battle.net account (first MRU entry in SavedAccountNames, or live session)
-            if (hasLive) {
-                Str curLogin = savedLogins.empty() ? Str() : sanitizeLogin(savedLogins[0]);
-                int idx = findByLogin(curLogin);
-                if (idx < 0 && !t->leavingId.empty() && curLogin.empty()) {
-                    for (int i = 0; i < (int)merged.size(); ++i) {
-                        if (merged[i].id == t->leavingId) {
-                            idx = i;
-                            break;
-                        }
-                    }
+            }
+            for (int k = 2; k <= 99; ++k) {
+                Str suf = L" " + std::to_wstring(k);
+                Str cut = cand;
+                if (cut.size() + suf.size() > 24) {
+                    cut.resize(24 - suf.size());
                 }
-                if (idx < 0) {
-                    if ((int)merged.size() < MAX_ACCOUNTS) {
-                        Profile p;
-                        p.id = generateAccountId();
-                        p.login = curLogin;
-                        p.region = curRegion;
-                        p.label = makeUniqueLabel(suggestLabelFromLogin(curLogin, curRegion));
-                        p.art = (int)(merged.size() % 5);
-                        idx = (int)merged.size();
-                        merged.push_back(std::move(p));
-                        ++added;
-                    }
-                } else {
-                    if (merged[idx].login.empty() && !curLogin.empty()) {
-                        merged[idx].login = curLogin;
-                    }
-                    merged[idx].region = curRegion;
-                    ++updated;
+                if (!exists(cut + suf)) {
+                    return cut + suf;
                 }
+            }
+            return cand;
+        };
 
-                if (idx >= 0) {
-                    activeTargetId = merged[idx].id;
-                    bool wasRunning = isBattleNetRunning();
-                    postProgress(t->owner, L"正在关闭战网以采集当前登录态…");
-                    if (stopAllBattleNet(true)) {
-                        postProgress(t->owner, L"正在保存快照（认证已加密）…");
-                        Str err;
-                        if (captureStoppedSessionTo(activeTargetId, err)) {
-                            capturedSnaps = 1;
-                        }
-                        if (wasRunning) {
-                            postProgress(t->owner, L"正在重新打开战网…");
-                            launchBattleNet(exe);
-                        }
+        if (hasLive) {
+            Str curLogin = savedLogins.empty() ? Str() : sanitizeLogin(savedLogins[0]);
+            int idx = findByLogin(curLogin);
+            if (idx < 0 && !t->leavingId.empty() && curLogin.empty()) {
+                for (int i = 0; i < (int)merged.size(); ++i) {
+                    if (merged[i].id == t->leavingId) {
+                        idx = i;
+                        break;
                     }
                 }
             }
-
-            // 2. Remaining remembered accounts in Battle.net.config (pre-filled for one-click login + capture)
-            size_t startIdx = (hasLive && !savedLogins.empty()) ? 1 : 0;
-            for (size_t k = startIdx; k < savedLogins.size(); ++k) {
-                if ((int)merged.size() >= MAX_ACCOUNTS) {
-                    break;
-                }
-                Str login = sanitizeLogin(savedLogins[k]);
-                if (login.empty() || findByLogin(login) >= 0) {
-                    continue;
-                }
-                Profile p;
-                p.id = generateAccountId();
-                p.login = login;
-                p.region = curRegion;
-                p.label = makeUniqueLabel(suggestLabelFromLogin(login, curRegion));
-                p.art = (int)(merged.size() % 5);
-                merged.push_back(std::move(p));
-                ++added;
-                ++histAdded;
-            }
-
-            if (added > 0 || updated > 0 || capturedSnaps > 0) {
-                res->ok = true;
-                res->hasMergedAccounts = true;
-                res->importedAdded = added;
-                res->mergedAccounts = std::move(merged);
-                if (!activeTargetId.empty() && capturedSnaps > 0) {
-                    res->newActiveId = activeTargetId;
-                }
-                if (capturedSnaps > 0 && histAdded > 0) {
-                    res->message = L"已采集当前战网号，另导入 " + std::to_wstring(histAdded) +
-                                   L" 个历史账号（点「去登录」补采）";
-                } else if (capturedSnaps > 0 && added > 0) {
-                    res->message = L"已直接导入当前战网账号并采集免密登录态";
-                } else if (capturedSnaps > 0) {
-                    res->message = L"已用当前战网刷新该账号的免密登录态";
-                } else if (histAdded > 0) {
-                    res->message = L"已导入 " + std::to_wstring(histAdded) +
-                                   L" 个战网历史账号（登录后即可保存免密态）";
-                } else {
-                    res->message = L"战网账号列表已更新，未能采集登录态，请确认已登录战网主界面";
+            if (idx < 0) {
+                if ((int)merged.size() < MAX_ACCOUNTS) {
+                    Profile p;
+                    p.id = generateAccountId();
+                    p.login = curLogin;
+                    p.region = curRegion;
+                    p.label = makeUniqueLabel(suggestLabelFromLogin(curLogin, curRegion));
+                    p.art = (int)(merged.size() % 5);
+                    idx = (int)merged.size();
+                    merged.push_back(std::move(p));
+                    ++added;
                 }
             } else {
-                res->ok = false;
-                res->message = L"战网中记住的账号均已存在于列表";
+                if (merged[idx].login.empty() && !curLogin.empty()) {
+                    merged[idx].login = curLogin;
+                }
+                if (!hasUsableSnapshot(merged[idx].id)) {
+                    merged[idx].region = curRegion;
+                }
             }
+
+            // Capture live Battle.net session only if this account does not already have a usable snapshot.
+            if (idx >= 0 && !hasUsableSnapshot(merged[idx].id)) {
+                activeTargetId = merged[idx].id;
+                bool wasRunning = isBattleNetRunning();
+                postProgress(t->owner, L"正在关闭战网以采集当前登录态…");
+                if (stopAllBattleNet(true)) {
+                    postProgress(t->owner, L"正在保存快照（认证已加密）…");
+                    Str err;
+                    if (captureStoppedSessionTo(activeTargetId, err)) {
+                        ++capturedSnaps;
+                        ++updated;
+                    }
+                    if (wasRunning) {
+                        postProgress(t->owner, L"正在重新打开战网…");
+                        launchBattleNet(exe);
+                    }
+                }
+            }
+        }
+
+        size_t startIdx = (hasLive && !savedLogins.empty()) ? 1 : 0;
+        for (size_t k = startIdx; k < savedLogins.size(); ++k) {
+            if ((int)merged.size() >= MAX_ACCOUNTS) {
+                break;
+            }
+            Str login = sanitizeLogin(savedLogins[k]);
+            if (login.empty() || findByLogin(login) >= 0) {
+                continue;
+            }
+            Profile p;
+            p.id = generateAccountId();
+            p.login = login;
+            p.region = curRegion;
+            p.label = makeUniqueLabel(suggestLabelFromLogin(login, curRegion));
+            p.art = (int)(merged.size() % 5);
+            merged.push_back(std::move(p));
+            ++added;
+            ++histAdded;
+        }
+
+        if (added > 0 || updated > 0 || capturedSnaps > 0) {
+            res->ok = true;
+            res->hasMergedAccounts = true;
+            res->importedAdded = added;
+            res->mergedAccounts = std::move(merged);
+            if (!activeTargetId.empty() && capturedSnaps > 0) {
+                res->newActiveId = activeTargetId;
+            }
+            if (added > 0 && capturedSnaps > 0) {
+                res->message = L"已导入 " + std::to_wstring(added) + L" 个账号（含 " +
+                               std::to_wstring(capturedSnaps) + L" 份免密态）";
+            } else if (capturedSnaps > 0) {
+                res->message = L"已补充更新 " + std::to_wstring(capturedSnaps) + L" 份免密登录态";
+            } else if (histAdded > 0) {
+                res->message = L"已导入 " + std::to_wstring(histAdded) + L" 个历史账号（登录后补采）";
+            } else {
+                res->message = L"已导入 " + std::to_wstring(added) + L" 个账号";
+            }
+        } else if (!hasLive && savedLogins.empty() && dirSum.sourceUsed.empty()) {
+            res->ok = false;
+            res->message = L"未检测到可导入数据，请手动选文件夹";
+        } else {
+            res->ok = false;
+            res->message = L"本机可导入的账号已全部在列表中";
         }
     } else if (t->kind == OpKind::ImportFolder) {
         postProgress(t->owner, L"正在读取并导入所选目录…");
@@ -824,7 +828,7 @@ void beginImport(bool autoScan, const Str &dir = L"", bool notifyBalloon = false
         task->leavingLogin = model.accounts[model.active].login;
     }
     task->notifyBalloon = notifyBalloon;
-    startOp(task, autoScan ? L"正在读取战网已登录账号…" : L"正在导入备份目录…");
+    startOp(task, autoScan ? L"正在扫描本机全部账号数据…" : L"正在导入所选文件夹…");
 }
 
 void beginImportFolderDialog(bool notifyBalloon = false) {
@@ -1806,8 +1810,8 @@ void trayMenu() {
         }
         AppendMenuW(menu, MF_POPUP, (UINT_PTR)regSub, L"登录新号 / 切区");
         HMENU impSub = CreatePopupMenu();
-        AppendMenuW(impSub, MF_STRING, 300, L"一键导入战网已登录账号");
-        AppendMenuW(impSub, MF_STRING, 301, L"手动选择本地备份文件夹…");
+        AppendMenuW(impSub, MF_STRING, 300, L"一键扫描导入本机账号");
+        AppendMenuW(impSub, MF_STRING, 301, L"手动选择文件夹导入…");
         AppendMenuW(menu, MF_POPUP, (UINT_PTR)impSub, L"导入战网 / 备份数据");
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);

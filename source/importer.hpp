@@ -394,14 +394,78 @@ inline int inferRegionFromAccountDir(const Str &accDir) {
     return 0;
 }
 
-inline int findExistingByIdOrLabel(const std::vector<Profile> &list, const Str &id) {
-    Str low = lower(id);
+inline int findExistingByIdOrLogin(const std::vector<Profile> &list, const Str &id, const Str &login = L"") {
+    Str lowId = lower(id);
+    Str lowLogin = login.empty() ? Str() : lower(login);
     for (int i = 0; i < (int)list.size(); ++i) {
-        if (lower(list[i].id) == low) {
+        if (lower(list[i].id) == lowId) {
+            return i;
+        }
+        if (!lowLogin.empty() && !list[i].login.empty() && lower(list[i].login) == lowLogin) {
             return i;
         }
     }
     return -1;
+}
+
+// Discovers existing local Battle.net account data directories on this machine (excluding our own store
+// and skipping reparse points). Used for read-only consolidation into %LOCALAPPDATA%\StarDockBN.
+inline std::vector<Str> discoverLocalAccountDataDirs() {
+    std::vector<Str> dirs;
+    Str selfDir = lower(canonicalFullPath(storagePath()));
+    auto pushUnique = [&](const Str &d) {
+        if (d.empty() || !dirExists(d) || isReparsePoint(d)) {
+            return;
+        }
+        Str full = canonicalFullPath(d);
+        if (full.empty() || isReparsePoint(full)) {
+            return;
+        }
+        Str low = lower(full);
+        if (!selfDir.empty() && low == selfDir) {
+            return;
+        }
+        for (const auto &e : dirs) {
+            if (lower(e) == low) {
+                return;
+            }
+        }
+        dirs.push_back(full);
+    };
+    Str local = localAppDataDir();
+    Str roaming = appDataDir();
+    if (!local.empty()) {
+        pushUnique(local + L"\\KManager\\Data");
+        pushUnique(local + L"\\Programs\\KManager\\Data");
+        pushUnique(local + L"\\KManager-RegionSwitch-Test\\Data");
+        pushUnique(local + L"\\Programs\\KManager Beta\\Data");
+        pushUnique(local + L"\\TcNo Account Switcher\\LoginCache\\BattleNet");
+        pushUnique(local + L"\\TcNo Account Switcher\\LoginCache\\Battle.net");
+    }
+    if (!roaming.empty()) {
+        pushUnique(roaming + L"\\KManager\\Data");
+        pushUnique(roaming + L"\\TcNo Account Switcher\\LoginCache\\BattleNet");
+        pushUnique(roaming + L"\\TcNo Account Switcher\\LoginCache\\Battle.net");
+        pushUnique(roaming + L"\\BNetSwitcher");
+    }
+    const wchar_t *uninstallKeys[] = {
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\KManager_is1",
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\KManagerRegionSwitchBeta_is1"};
+    for (const wchar_t *k : uninstallKeys) {
+        wchar_t loc[1024]{};
+        DWORD sz = sizeof(loc);
+        if (RegGetValueW(HKEY_CURRENT_USER, k, L"InstallLocation", RRF_RT_REG_SZ, nullptr, loc, &sz) ==
+                ERROR_SUCCESS ||
+            RegGetValueW(HKEY_LOCAL_MACHINE, k, L"InstallLocation", RRF_RT_REG_SZ, nullptr, loc, &sz) ==
+                ERROR_SUCCESS) {
+            Str base = loc;
+            while (!base.empty() && (base.back() == L'\\' || base.back() == L'/')) {
+                base.pop_back();
+            }
+            pushUnique(base + L"\\Data");
+        }
+    }
+    return dirs;
 }
 
 // Imports accounts and session snapshots from a chosen backup folder (StarDockBN backup dir,
@@ -441,11 +505,13 @@ inline ImportSummary importFromDirectory(const Str &rawDir, const std::vector<Pr
 
     auto mergeOne = [&](const Str &rawCandidateId, const Str &label, const Str &login, int region,
                         const Str &accDir) {
-        int idx = findExistingByIdOrLabel(sum.mergedAccounts, rawCandidateId);
+        Str cleanLogin = sanitizeLogin(login);
+        int idx = findExistingByIdOrLogin(sum.mergedAccounts, rawCandidateId, cleanLogin);
         if (idx >= 0) {
             // Never silently overwrite an existing usable snapshot during import (H-02).
             const Str &existingId = sum.mergedAccounts[idx].id;
-            if (!hasUsableSnapshot(existingId) && importSessionDirectory(accDir, existingId)) {
+            if (!hasUsableSnapshot(existingId) && !accDir.empty() &&
+                importSessionDirectory(accDir, existingId)) {
                 ++sum.snapshots;
                 ++sum.updated;
             }
@@ -462,7 +528,7 @@ inline ImportSummary importFromDirectory(const Str &rawDir, const std::vector<Pr
         Profile p;
         p.id = id;
         p.label = sanitizeLabel(label, L"导入账号");
-        p.login = sanitizeLogin(login);
+        p.login = cleanLogin;
         p.region = (region >= 0 && region < 4) ? region : inferRegionFromAccountDir(accDir);
         p.art = (int)(sum.mergedAccounts.size() % 5);
         if (!valid(p)) {
@@ -622,6 +688,25 @@ inline ImportSummary importFromDirectory(const Str &rawDir, const std::vector<Pr
         sum.error = L"未在该目录发现可导入的账号数据";
     }
     return sum;
+}
+
+// Read-only scan and import of all discovered local account directories into %LOCALAPPDATA%\StarDockBN.
+inline ImportSummary importAllDiscoveredLocalDirs(const std::vector<Profile> &existing) {
+    ImportSummary total;
+    total.mergedAccounts = existing;
+    auto dirs = discoverLocalAccountDataDirs();
+    if (dirs.empty()) {
+        return total;
+    }
+    total.sourceUsed = dirs[0];
+    for (const auto &d : dirs) {
+        auto r = importFromDirectory(d, total.mergedAccounts);
+        total.mergedAccounts = std::move(r.mergedAccounts);
+        total.added += r.added;
+        total.updated += r.updated;
+        total.snapshots += r.snapshots;
+    }
+    return total;
 }
 
 } // namespace star
