@@ -135,27 +135,154 @@ inline std::string buildMinimalLoginConfig(int region) {
     return root.dump(4);
 }
 
+// Extracts MRU-ordered, deduplicated saved account names from Battle.net.config
+// (Client.SavedAccountNames and per-install <hash>.Client.SavedAccountNames).
+inline std::vector<std::string> extractBattleNetSavedAccounts(std::string_view jsonText) {
+    std::vector<std::string> out;
+    Json root;
+    if (jsonText.empty() || !Json::parse(jsonText, root) || !root.isObject()) {
+        return out;
+    }
+    auto toLowAscii = [](std::string_view s) {
+        std::string r;
+        r.reserve(s.size());
+        for (char c : s) {
+            r.push_back((c >= 'A' && c <= 'Z') ? (char)(c + 32) : c);
+        }
+        return r;
+    };
+    auto addCsv = [&](std::string_view csv) {
+        size_t pos = 0;
+        while (pos <= csv.size()) {
+            size_t comma = csv.find(',', pos);
+            std::string_view part =
+                comma == std::string_view::npos ? csv.substr(pos) : csv.substr(pos, comma - pos);
+            while (!part.empty() && (part.front() == ' ' || part.front() == '\t' || part.front() == '\r' ||
+                                     part.front() == '\n')) {
+                part.remove_prefix(1);
+            }
+            while (!part.empty() && (part.back() == ' ' || part.back() == '\t' || part.back() == '\r' ||
+                                     part.back() == '\n')) {
+                part.remove_suffix(1);
+            }
+            if (!part.empty()) {
+                std::string low = toLowAscii(part);
+                bool dup = false;
+                for (const auto &e : out) {
+                    if (toLowAscii(e) == low) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    out.emplace_back(part);
+                }
+            }
+            if (comma == std::string_view::npos) {
+                break;
+            }
+            pos = comma + 1;
+        }
+    };
+    auto inspectClient = [&](const Json &node) {
+        if (const auto *client = node.find("Client"); client && client->isObject()) {
+            if (const auto *saved = client->find("SavedAccountNames"); saved && saved->isString()) {
+                addCsv(saved->sval);
+            }
+        }
+    };
+    inspectClient(root);
+    for (const auto &kv : root.obj) {
+        if (kv.first == "Client" || kv.first == "Services" || kv.first == "Games") {
+            continue;
+        }
+        if (kv.second.isObject()) {
+            inspectClient(kv.second);
+        }
+    }
+    return out;
+}
+
+inline Str suggestLabelFromLogin(const Str &login, int region) {
+    Str s = trim(login);
+    if (s.empty()) {
+        int r = (region >= 0 && region < 4) ? region : 0;
+        return Str(L"战网账号·") + regions[r];
+    }
+    size_t at = s.find(L'@');
+    if (at != Str::npos && at > 0) {
+        s = s.substr(0, at);
+    } else {
+        size_t hash = s.find(L'#');
+        if (hash != Str::npos && hash > 0) {
+            s = s.substr(0, hash);
+        }
+    }
+    Str digits;
+    bool phoneLike = !s.empty();
+    for (size_t i = 0; i < s.size(); ++i) {
+        wchar_t c = s[i];
+        if (c >= L'0' && c <= L'9') {
+            digits.push_back(c);
+        } else if (c == L'-' || c == L' ' || (c == L'+' && i == 0)) {
+            continue;
+        } else {
+            phoneLike = false;
+            break;
+        }
+    }
+    if (phoneLike && digits.size() >= 6) {
+        if (digits.size() >= 11) {
+            s = digits.substr(0, 3) + L"****" + digits.substr(digits.size() - 4);
+        } else {
+            s = digits.substr(0, 2) + L"***" + digits.substr(digits.size() - 2);
+        }
+    }
+    if (s.size() > 24) {
+        s.resize(24);
+    }
+    return s;
+}
+
 // Rewrites Battle.net.config for switching to a target region or clean login,
 // preserving existing Games/Version/Toasts/install paths while resetting auth fields.
+// Returns false if existingJson is non-empty but malformed (never silently wipes Games config).
+// When prefillLogin is non-empty, pre-fills SavedAccountNames so Battle.net opens straight to that account.
 inline bool buildCrossRegionLoginConfig(std::string_view existingJson, int targetRegion,
-                                        std::string &outJson) {
+                                        std::string &outJson, std::string_view prefillLogin = {}) {
     if (targetRegion < 0 || targetRegion > 3) {
         return false;
     }
-    Json root;
-    if (existingJson.empty() || !Json::parse(existingJson, root) || !root.isObject()) {
-        outJson = buildMinimalLoginConfig(targetRegion);
-        return true;
+    std::string_view trimmed = existingJson;
+    while (!trimmed.empty() && (trimmed.front() == ' ' || trimmed.front() == '\t' || trimmed.front() == '\r' ||
+                                trimmed.front() == '\n')) {
+        trimmed.remove_prefix(1);
     }
-    auto stripAuth = [](Json &node) {
-        if (auto *client = node.find("Client"); client && client->isObject()) {
-            client->erase("AutoLogin");
-            client->erase("AutoLoginCN");
-            client->erase("RememberAccountName");
-            client->erase("SavedAccountNames");
+    Json root;
+    if (trimmed.empty()) {
+        root = Json::makeObject();
+    } else if (!Json::parse(existingJson, root) || !root.isObject()) {
+        return false;
+    }
+    std::string safePrefill;
+    for (unsigned char c : prefillLogin) {
+        if (c >= 0x20 && c != 0x7f && c != ',') {
+            safePrefill.push_back((char)c);
+        }
+    }
+    auto resetAuth = [&](Json &node) {
+        auto &client = node.ensureObject("Client");
+        client.erase("AutoLogin");
+        client.erase("AutoLoginCN");
+        if (!safePrefill.empty()) {
+            client.set("RememberAccountName", Json::makeBool(true));
+            client.set("SavedAccountNames", Json::makeString(safePrefill));
+        } else {
+            client.erase("RememberAccountName");
+            client.erase("SavedAccountNames");
         }
     };
-    stripAuth(root);
+    resetAuth(root);
     applyRegionSettings(root, targetRegion);
     for (auto &kv : root.obj) {
         if (kv.first == "Client" || kv.first == "Services" || kv.first == "Games") {
@@ -163,7 +290,7 @@ inline bool buildCrossRegionLoginConfig(std::string_view existingJson, int targe
         }
         if (kv.second.isObject() &&
             (kv.second.find("Client") || kv.second.find("Services") || kv.second.find("Path"))) {
-            stripAuth(kv.second);
+            resetAuth(kv.second);
             applyRegionSettings(kv.second, targetRegion);
         }
     }
@@ -302,8 +429,14 @@ inline bool parseSemVer(std::string_view raw, int &maj, int &min, int &pat) {
         parts[idx++] = val;
         if (pos < raw.size()) {
             if (raw[pos] == '.') {
+                if (idx >= 3) {
+                    return false;
+                }
                 ++pos;
-            } else if (raw[pos] == '-' || raw[pos] == '+' || raw[pos] == ' ') {
+                if (pos >= raw.size() || raw[pos] < '0' || raw[pos] > '9') {
+                    return false;
+                }
+            } else if (raw[pos] == '-' || raw[pos] == '+') {
                 break;
             } else {
                 return false;
@@ -335,7 +468,99 @@ inline bool isNewerVersion(std::string_view current, std::string_view remote) {
 }
 
 inline bool isSafeReleaseUrl(std::string_view url, std::string_view expectedPrefix) {
-    return url.size() >= expectedPrefix.size() && url.substr(0, expectedPrefix.size()) == expectedPrefix;
+    if (url.size() < expectedPrefix.size() || url.substr(0, expectedPrefix.size()) != expectedPrefix) {
+        return false;
+    }
+    if (url.find("..") != std::string_view::npos || url.find('\\') != std::string_view::npos) {
+        return false;
+    }
+    for (unsigned char c : url) {
+        if (c <= 0x20 || c >= 0x7f || c == '"' || c == '\'' || c == '<' || c == '>') {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline std::string sanitizeReleaseTag(std::string_view tag) {
+    std::string out;
+    for (unsigned char c : tag) {
+        if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '.' ||
+            c == '-' || c == '_' || c == '+') {
+            out.push_back((char)c);
+            if (out.size() >= 24) {
+                break;
+            }
+        }
+    }
+    return out;
+}
+
+// Pure path validators for Blizzard Battle.net / Agent processes (H-03) and safe import segments (M-01)
+inline bool isVerifiedBattleNetClientPath(std::wstring_view path) {
+    if (path.empty()) {
+        return false;
+    }
+    Str low = lower(Str(path));
+    for (auto &ch : low) {
+        if (ch == L'/') {
+            ch = L'\\';
+        }
+    }
+    size_t slash = low.find_last_of(L'\\');
+    Str base = slash == Str::npos ? low : low.substr(slash + 1);
+    bool validName = (base == L"battle.net.exe" || base == L"battle.net helper.exe" ||
+                      base == L"battle.net launcher.exe" || base == L"battle.net beta.exe");
+    if (!validName) {
+        return false;
+    }
+    return low.find(L"\\battle.net\\") != Str::npos;
+}
+
+inline bool isVerifiedBattleNetAgentPath(std::wstring_view path) {
+    if (path.empty()) {
+        return false;
+    }
+    Str low = lower(Str(path));
+    for (auto &ch : low) {
+        if (ch == L'/') {
+            ch = L'\\';
+        }
+    }
+    size_t slash = low.find_last_of(L'\\');
+    if (slash == Str::npos || low.substr(slash + 1) != L"agent.exe") {
+        return false;
+    }
+    return low.find(L"\\battle.net\\agent") != Str::npos || low.find(L"\\battle.net\\") != Str::npos;
+}
+
+inline bool isSafeSinglePathSegment(std::wstring_view seg) {
+    if (seg.empty() || seg == L"." || seg == L".." || seg.size() > 120) {
+        return false;
+    }
+    if (seg.back() == L' ' || seg.back() == L'.') {
+        return false;
+    }
+    for (wchar_t c : seg) {
+        if (c < 32 || c == L'\\' || c == L'/' || c == L':' || c == L'*' || c == L'?' || c == L'"' ||
+            c == L'<' || c == L'>' || c == L'|') {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool isAllowedBattleNetRegKey(std::wstring_view keyPath) {
+    if (keyPath.empty() || keyPath.size() > 512) {
+        return false;
+    }
+    if (keyPath.find(L'/') != std::wstring_view::npos || keyPath.find(L"..") != std::wstring_view::npos ||
+        keyPath.find(L'\0') != std::wstring_view::npos) {
+        return false;
+    }
+    Str low = lower(Str(keyPath));
+    constexpr std::wstring_view prefix = L"software\\blizzard entertainment\\battle.net\\";
+    return low.size() > prefix.size() && low.compare(0, prefix.size(), prefix) == 0;
 }
 
 } // namespace star

@@ -2,6 +2,40 @@
 
 本项目遵循语义化版本号，记录每个版本的功能更新与问题修复。
 
+## v0.5.2 (2027-01-02)
+
+### 新特性
+- **直接导入战网客户端账号**：
+  - 「导入数据」改为直接一键导入当前战网客户端已登录账号与历史记住账号（`SavedAccountNames`），自动识别区服、生成备注并采集免密登录态。
+  - 「去登录」自动将对应账号预填回战网登录框；「保存当前」自动预填推荐备注与账号名。
+- **更新检测开关与传输加固**：
+  - 托盘新增「自动检查更新」开关，可随时关闭联网检测；WinHTTP 显式限定 TLS 1.2+ 并禁用自动重定向，严格 3 段 SemVer 与 URL/标签消毒。
+
+### 修复与安全加固
+- **修复「全部」筛选标签无法点击的问题**：
+  - 修复 `Filter` 与 `HideFloat` 枚举撞号导致点击「全部」无法切回且误关桌面浮框的缺陷（新增编译期 `static_assert` 与单元测试防撞）。
+  - 修复吸附动画最后一帧结束未刷新点击热区、`WM_DPICHANGED` 穿透进 `WM_ACTIVATE` 的问题。
+- **文件系统与导入安全（H-01 / H-02 / M-01）**：
+  - 在 `deleteDirRecursive`、`copyDirBestEffort`、`copyFileBestEffort`、`hasAnyFile`、`pruneBackups`、`ensureDir` 及导入器入口全面拒绝顶层与子级重解析点（junction / symlink），删除仅移除链接本身。
+  - 导入账号 ID 强制小写并大小写不敏感查重，禁止 NTFS 大小写别名或重复 ID 静默覆盖已有可用快照；`decode` 拒绝重复 ID。
+  - 新增 `resolveDirectChildDir()` 与 `isSafeSinglePathSegment()` 封堵 `accounts.json` 路径穿越与源目录 junction；清理未使用的第三方路径死代码；导入复制增加 `CopyBudget` 配额（512 MB / 10,000 文件 / 单文件 64 MB）。
+- **进程关闭安全（H-03）**：
+  - 枚举与关闭进程严格校验完整路径位于 `\Battle.net\` 目录内，强杀前二次比对 `GetProcessTimes` 创建时间防 PID 复用，杜绝误杀无关 `Agent.exe` / `battle.net*`。
+- **认证快照信任链与 JSON 防 DoS（M-02 / M-08）**：
+  - 统一 `validateRegEntries()` 与 `isAllowedBattleNetRegKey()` 并强制用于保存、加载、恢复三端；原生 `auth.dat` 导入时改为先解密校验再重新 DPAPI 加密；`isSessionDirUsable()` 增加解密校验。
+  - `json.hpp` 增加节点数（65,536）、对象键数（4,096）与字符串总量（8 MB）上限，使用 `unordered_map` 消除对象键 O(n²) 性能放大，拒绝孤立低代理项与非法 UTF-8。
+- **事务恢复、隐私与并发健壮性（M-03 ~ M-07 / M-09 / M-10）**：
+  - `clearBattleNetAuthRegistry` / `clearBattleNetLocalState` 备份失败立即中止清理且不 `prune`；`restoreSessionFrom` 改为预检 → 回滚点 → 逐步校验 → 失败自动回滚；`copyFileBestEffort` 改为临时文件原子替换并修正 `ReadFile` 循环；启动期自动恢复半提交 `.bak` 快照。
+  - 离开账号备份核对 `SavedAccountNames` 首项与 `leavingLogin` 一致，防止手动换号后错写旧快照。
+  - 检查 `WM_OP_DONE` 的 `writeAccounts` 返回值（失败回滚内存状态）与 `deleteAccountSnapshot` 返回值；保存工作线程句柄、处理 `WM_QUERYENDSESSION`、退出前等待完成，`model.busy` 期间禁用托盘退出与编辑快捷键并在任务启动前离开编辑页。
+  - 数据目录显式设置当前用户私有 DACL（仅当前用户、`SYSTEM`、`Administrators`）；同步修正界面与文档关于 DPAPI 加密范围的表述。
+- **体验与边界修复（L-01 ~ L-15）**：
+  - 修复自启关闭假成功与 `StartupFolder` 禁用态识别；损坏 `Battle.net.config` 拒绝静默覆盖并先保留 `cfg_` 滚动备份；锁定态禁用切区登录；`profiles.dat` 改用唯一临时名并维护 `.bak` 回退备份。
+  - 加强带 `+`/`-`/短号手机号脱敏；禁止登录名含逗号；新增账号查重提示；恢复托盘双击唤起；修复动画中暂停卡死与高 DPI 小工作区误折叠；删除账号保留当前区服筛选。
+  - `tests.cpp` 全部改用不受 `-DNDEBUG` 影响的 `CHECK()` 宏并补充全套回归断言。
+
+---
+
 ## v0.5.1 (2027-01-02)
 
 ### 新特性

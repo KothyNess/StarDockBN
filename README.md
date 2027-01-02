@@ -22,9 +22,12 @@
 
 ## 安全与隐私说明
 
-- 所有账号列表（`%LOCALAPPDATA%\StarDockBN\profiles.dat`）及每个账号的认证注册表快照（`sessions\<id>\Registry\auth.dat`）均通过当前 Windows 用户的 **DPAPI (`CryptProtectData`)** 加密保护，不存储明文密码。
-- 清空本地状态与认证前，会在 `%LOCALAPPDATA%\StarDockBN\backups` 自动保留最近 5 份滚动备份。
-- 导入外部本地数据时仅执行只读拷贝，且注册表导入严格限制在 `Software\Blizzard Entertainment\Battle.net\*` 路径下。
+- 账号列表（`%LOCALAPPDATA%\StarDockBN\profiles.dat`，附带滚动备份 `profiles.dat.bak`）及每个账号的认证注册表快照（`sessions\<id>\Registry\auth.dat`）均通过当前 Windows 用户的 **DPAPI (`CryptProtectData`)** 加密保护，不存储明文密码。
+- 会话快照中的 `Battle.net.config`、`Local\Account`、`CachedData.db` 与浏览器缓存按原样存放在 `%LOCALAPPDATA%\StarDockBN` 下（已显式收紧目录 DACL 仅允许当前用户、`SYSTEM` 与 `Administrators` 访问，其中 Cookie 本身为 Chromium `v10` 密文）。
+- 清空本地状态与认证前，会在 `%LOCALAPPDATA%\StarDockBN\backups` 分别保留最近 5 份 `local_`、`reg_` 及 `cfg_` 滚动备份；备份失败时立即中止清理。
+- 所有文件系统删除/复制与导入流程均拒绝并跳过重解析点（junction / symlink），导入仅允许直接子目录与 `Software\Blizzard Entertainment\Battle.net\*` 注册表路径，且原生 `auth.dat` 导入时会解密校验并重新 DPAPI 加密。
+- 进程关闭严格校验完整路径与进程创建时间，绝不按裸文件名误杀其他软件的 `Agent.exe` 或无关进程。
+- 启动 12 秒后及每 6 小时仅向 `api.github.com` 发起只读 HTTPS GET 检查新版本（不携带任何账号或路径信息），可在托盘菜单随时关闭「自动检查更新」。
 
 ## 目录结构
 
@@ -54,6 +57,11 @@
 ## 更新日志
 
 完整版本记录见 [CHANGELOG.md](CHANGELOG.md)。
+
+### v0.5.2 (2027-01-02)
+- **直接导入战网客户端账号**：一键读取当前战网已登录账号与历史记住账号，自动识别区服并预填登录邮箱与推荐备注。
+- **修复「全部」筛选标签无法点击**：解决 `Filter` 与 `HideFloat` 枚举撞号导致无法切回全部且误关浮框的问题。
+- **全面安全与可靠性加固**：拦截顶层/子级目录联接越界操作（H-01）、防 NTFS 大小写别名覆盖快照（H-02）、进程严格路径+创建时间校验防误杀（H-03）、封堵导入路径穿越与统一认证白名单重加密（M-01/M-02）、事务化切换恢复与回滚（M-03/M-04）、JSON 防 DoS 与严格 UTF-8（M-08）、显式私有 DACL 与 `profiles.dat.bak` 备份、托盘新增「自动检查更新」开关及全套回归测试。
 
 ### v0.5.1 (2027-01-02)
 - **新增静默更新检测（托盘内提示，零弹窗打扰）**：启动后延迟静默查询 GitHub Releases 最新版本（支持系统代理、每 6 小时自动复检），发现新版本仅在托盘悬停文案与托盘右键菜单顶部提示「● 发现新版本 vX.Y.Z（点击前往下载）」，绝不弹出打扰弹窗。

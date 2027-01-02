@@ -99,6 +99,14 @@ inline Str backupsRootDir() {
     return d.empty() ? Str() : d + L"\\backups";
 }
 
+inline bool isReparsePoint(const Str &path) {
+    if (path.empty()) {
+        return false;
+    }
+    DWORD attr = GetFileAttributesW(path.c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+}
+
 inline bool fileExists(const Str &path) {
     DWORD attr = GetFileAttributesW(path.c_str());
     return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
@@ -110,7 +118,7 @@ inline bool dirExists(const Str &path) {
 }
 
 inline bool ensureDir(const Str &dir) {
-    if (dir.empty()) {
+    if (dir.empty() || isReparsePoint(dir)) {
         return false;
     }
     if (dirExists(dir)) {
@@ -152,9 +160,15 @@ inline bool readAllBytes(const Str &path, std::string &out) {
 }
 
 inline bool writeAllBytesAtomic(const Str &path, const void *data, size_t size) {
-    ensureDir(parentDir(path));
-    Str tmp =
-        path + L".tmp." + std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(GetTickCount64());
+    if (path.empty() || isReparsePoint(path)) {
+        return false;
+    }
+    if (!ensureDir(parentDir(path))) {
+        return false;
+    }
+    static uint32_t seq = 0;
+    Str tmp = path + L".tmp." + std::to_wstring(GetCurrentProcessId()) + L"." +
+              std::to_wstring(GetTickCount64()) + L"." + std::to_wstring(++seq);
     HANDLE f =
         CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) {
@@ -176,54 +190,98 @@ inline bool writeAllBytesAtomic(const Str &path, const void *data, size_t size) 
 }
 
 inline bool copyFileBestEffort(const Str &src, const Str &dst) {
+    if (src.empty() || dst.empty() || isReparsePoint(src) || isReparsePoint(dst)) {
+        return false;
+    }
     if (!fileExists(src)) {
         return false;
     }
-    ensureDir(parentDir(dst));
-    if (CopyFileW(src.c_str(), dst.c_str(), FALSE)) {
-        return true;
-    }
-    // Fallback read/write with permissive share mode in case a file is still shared-read open.
-    HANDLE in = CreateFileW(src.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (in == INVALID_HANDLE_VALUE) {
+    if (!ensureDir(parentDir(dst))) {
         return false;
     }
-    HANDLE out =
-        CreateFileW(dst.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (out == INVALID_HANDLE_VALUE) {
-        CloseHandle(in);
-        return false;
-    }
-    BYTE buf[65536];
-    DWORD r = 0, w = 0;
-    bool ok = true;
-    while (ReadFile(in, buf, sizeof(buf), &r, nullptr) && r > 0) {
-        if (!WriteFile(out, buf, r, &w, nullptr) || w != r) {
-            ok = false;
-            break;
-        }
-    }
-    CloseHandle(out);
-    CloseHandle(in);
+    // Always copy through a unique temporary file and atomically swap into dst so failures never erase dst.
+    static uint32_t seq = 0;
+    Str tmp = dst + L".tmp." + std::to_wstring(GetCurrentProcessId()) + L"." +
+              std::to_wstring(GetTickCount64()) + L"." + std::to_wstring(++seq);
+    bool ok = CopyFileW(src.c_str(), tmp.c_str(), FALSE) != 0;
     if (!ok) {
-        DeleteFileW(dst.c_str());
+        HANDLE in = CreateFileW(src.c_str(), GENERIC_READ,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (in == INVALID_HANDLE_VALUE) {
+            return false;
+        }
+        BY_HANDLE_FILE_INFORMATION fi{};
+        if (!GetFileInformationByHandle(in, &fi) || (fi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+            (fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            CloseHandle(in);
+            return false;
+        }
+        HANDLE out = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+                                 nullptr);
+        if (out == INVALID_HANDLE_VALUE) {
+            CloseHandle(in);
+            return false;
+        }
+        BYTE buf[65536];
+        DWORD r = 0, w = 0;
+        ok = true;
+        for (;;) {
+            if (!ReadFile(in, buf, sizeof(buf), &r, nullptr)) {
+                ok = false;
+                break;
+            }
+            if (r == 0) {
+                break;
+            }
+            if (!WriteFile(out, buf, r, &w, nullptr) || w != r) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
+            ok = FlushFileBuffers(out) != 0;
+        }
+        CloseHandle(out);
+        CloseHandle(in);
+    }
+    if (ok) {
+        SetFileAttributesW(tmp.c_str(), FILE_ATTRIBUTE_NORMAL);
+        ok = MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_WRITE_THROUGH | MOVEFILE_REPLACE_EXISTING) != 0;
+    }
+    if (!ok) {
+        DeleteFileW(tmp.c_str());
     }
     return ok;
 }
 
 inline bool deleteFileBestEffort(const Str &path) {
-    if (!fileExists(path)) {
+    DWORD attr = GetFileAttributesW(path.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES) {
         return true;
     }
-    SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+    if (!(attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+    }
     return DeleteFileW(path.c_str()) != 0;
 }
 
 inline bool deleteDirRecursive(const Str &dir) {
-    if (!dirExists(dir)) {
+    if (dir.empty()) {
+        return false;
+    }
+    DWORD attr = GetFileAttributesW(dir.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES) {
         return true;
     }
+    // Critical (H-01): never traverse a top-level junction/symlink; remove only the link itself.
+    if (attr & FILE_ATTRIBUTE_REPARSE_POINT) {
+        return RemoveDirectoryW(dir.c_str()) != 0;
+    }
+    if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        return false;
+    }
+    bool allOk = true;
     WIN32_FIND_DATAW fd{};
     HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
     if (h != INVALID_HANDLE_VALUE) {
@@ -234,50 +292,97 @@ inline bool deleteDirRecursive(const Str &dir) {
             Str child = dir + L"\\" + fd.cFileName;
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
                 if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
-                    RemoveDirectoryW(child.c_str());
-                } else {
-                    deleteDirRecursive(child);
+                    if (!RemoveDirectoryW(child.c_str())) {
+                        allOk = false;
+                    }
+                } else if (!deleteDirRecursive(child)) {
+                    allOk = false;
                 }
             } else {
-                SetFileAttributesW(child.c_str(), FILE_ATTRIBUTE_NORMAL);
-                DeleteFileW(child.c_str());
+                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                    SetFileAttributesW(child.c_str(), FILE_ATTRIBUTE_NORMAL);
+                }
+                if (!DeleteFileW(child.c_str())) {
+                    allOk = false;
+                }
             }
         } while (FindNextFileW(h, &fd));
         FindClose(h);
     }
     SetFileAttributesW(dir.c_str(), FILE_ATTRIBUTE_NORMAL);
-    return RemoveDirectoryW(dir.c_str()) != 0;
+    return RemoveDirectoryW(dir.c_str()) != 0 && allOk;
 }
 
-inline void copyDirBestEffort(const Str &src, const Str &dst) {
-    if (!dirExists(src)) {
-        return;
+struct CopyBudget {
+    size_t maxFiles = 10000;
+    uint64_t maxBytes = 512ull * 1024 * 1024;
+    uint64_t maxSingleFile = 64ull * 1024 * 1024;
+    size_t files = 0;
+    uint64_t bytes = 0;
+    bool exceeded = false;
+};
+
+inline bool copyDirBestEffort(const Str &src, const Str &dst, CopyBudget *budget = nullptr) {
+    if (src.empty() || dst.empty() || isReparsePoint(src) || isReparsePoint(dst)) {
+        return false;
     }
-    ensureDir(dst);
+    if (!dirExists(src)) {
+        return false;
+    }
+    if (!ensureDir(dst)) {
+        return false;
+    }
+    bool allOk = true;
     WIN32_FIND_DATAW fd{};
     HANDLE h = FindFirstFileW((src + L"\\*").c_str(), &fd);
     if (h == INVALID_HANDLE_VALUE) {
-        return;
+        return false;
     }
     do {
         if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) {
             continue;
         }
+        // Skip all reparse points (both directories and file symlinks).
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+            continue;
+        }
         Str s = src + L"\\" + fd.cFileName;
         Str d = dst + L"\\" + fd.cFileName;
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
-                copyDirBestEffort(s, d);
+            if (!copyDirBestEffort(s, d, budget)) {
+                allOk = false;
+                if (budget && budget->exceeded) {
+                    break;
+                }
             }
         } else {
-            copyFileBestEffort(s, d);
+            uint64_t fsz = ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+            if (budget) {
+                if (fsz > budget->maxSingleFile) {
+                    continue;
+                }
+                if (budget->files + 1 > budget->maxFiles || budget->bytes + fsz > budget->maxBytes) {
+                    budget->exceeded = true;
+                    allOk = false;
+                    break;
+                }
+            }
+            if (copyFileBestEffort(s, d)) {
+                if (budget) {
+                    ++budget->files;
+                    budget->bytes += fsz;
+                }
+            } else {
+                allOk = false;
+            }
         }
     } while (FindNextFileW(h, &fd));
     FindClose(h);
+    return allOk;
 }
 
 inline bool hasAnyFile(const Str &dir) {
-    if (!dirExists(dir)) {
+    if (!dirExists(dir) || isReparsePoint(dir)) {
         return false;
     }
     WIN32_FIND_DATAW fd{};
@@ -290,9 +395,12 @@ inline bool hasAnyFile(const Str &dir) {
         if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) {
             continue;
         }
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+            continue;
+        }
         Str child = dir + L"\\" + fd.cFileName;
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && hasAnyFile(child)) {
+            if (hasAnyFile(child)) {
                 found = true;
                 break;
             }
@@ -306,16 +414,17 @@ inline bool hasAnyFile(const Str &dir) {
 }
 
 inline Str timestampTag() {
+    static uint32_t seq = 0;
     SYSTEMTIME st{};
     GetLocalTime(&st);
-    wchar_t buf[32]{};
-    wsprintfW(buf, L"%04u%02u%02u_%02u%02u%02u", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute,
-              st.wSecond);
+    wchar_t buf[64]{};
+    wsprintfW(buf, L"%04u%02u%02u_%02u%02u%02u_%03u_%u", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute,
+              st.wSecond, st.wMilliseconds, ++seq);
     return buf;
 }
 
 inline void pruneBackups(const Str &parent, const Str &prefix, size_t keepMax = 5) {
-    if (!dirExists(parent)) {
+    if (!dirExists(parent) || isReparsePoint(parent)) {
         return;
     }
     std::vector<Str> names;
@@ -325,7 +434,8 @@ inline void pruneBackups(const Str &parent, const Str &prefix, size_t keepMax = 
         return;
     }
     do {
-        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && wcscmp(fd.cFileName, L".") &&
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+            !(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && wcscmp(fd.cFileName, L".") &&
             wcscmp(fd.cFileName, L"..")) {
             names.push_back(fd.cFileName);
         }
@@ -348,7 +458,14 @@ struct ProcInfo {
     bool isClient = false;
     bool isAgent = false;
     Str exePath;
+    FILETIME createTime{};
+    bool hasCreateTime = false;
 };
+
+inline bool getProcessCreateTime(HANDLE hProc, FILETIME &out) {
+    FILETIME exitT{}, kernelT{}, userT{};
+    return hProc && GetProcessTimes(hProc, &out, &exitT, &kernelT, &userT) != 0;
+}
 
 inline std::vector<ProcInfo> listBattleNetProcesses() {
     std::vector<ProcInfo> out;
@@ -363,16 +480,29 @@ inline std::vector<ProcInfo> listBattleNetProcesses() {
     PROCESSENTRY32W pe{};
     pe.dwSize = sizeof(pe);
     for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe)) {
-        bool cli = isBattleNetClientExeName(pe.szExeFile);
-        bool ag = isBattleNetAgentExeName(pe.szExeFile);
-        if (!cli && !ag) {
+        bool maybeCli = isBattleNetClientExeName(pe.szExeFile);
+        bool maybeAg = isBattleNetAgentExeName(pe.szExeFile);
+        if (!maybeCli && !maybeAg) {
             continue;
         }
         DWORD sess = 0;
         if (!ProcessIdToSessionId(pe.th32ProcessID, &sess) || sess != mine) {
             continue;
         }
-        out.push_back({pe.th32ProcessID, cli, ag, cli ? exeOf(pe.th32ProcessID) : Str()});
+        // Critical (H-03): always inspect full image path so unrelated Agent.exe / battle.net* are never killed.
+        Str fullPath = exeOf(pe.th32ProcessID);
+        bool cli = maybeCli && isVerifiedBattleNetClientPath(fullPath);
+        bool ag = maybeAg && isVerifiedBattleNetAgentPath(fullPath);
+        if (!cli && !ag) {
+            continue;
+        }
+        ProcInfo info{pe.th32ProcessID, cli, ag, fullPath, {}, false};
+        HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
+        if (hp) {
+            info.hasCreateTime = getProcessCreateTime(hp, info.createTime);
+            CloseHandle(hp);
+        }
+        out.push_back(std::move(info));
     }
     CloseHandle(snap);
     return out;
@@ -392,9 +522,9 @@ inline bool isBattleNetClientRunning() {
 }
 
 inline Str findBattleNetExe() {
-    // 1. Prefer currently running Battle.net.exe path
+    // 1. Prefer currently running verified Battle.net.exe path
     for (const auto &p : listBattleNetProcesses()) {
-        if (p.isClient && battle(p.exePath) && fileExists(p.exePath)) {
+        if (p.isClient && battle(p.exePath) && fileExists(p.exePath) && !isReparsePoint(p.exePath)) {
             return p.exePath;
         }
     }
@@ -412,14 +542,14 @@ inline Str findBattleNetExe() {
                 dir.pop_back();
             }
             Str exe = dir + L"\\Battle.net.exe";
-            if (fileExists(exe)) {
+            if (fileExists(exe) && !isReparsePoint(exe) && isVerifiedBattleNetClientPath(exe)) {
                 return exe;
             }
         }
     }
     // 3. Default install location
     Str def = L"C:\\Program Files (x86)\\Battle.net\\Battle.net.exe";
-    if (fileExists(def)) {
+    if (fileExists(def) && !isReparsePoint(def) && isVerifiedBattleNetClientPath(def)) {
         return def;
     }
     return {};
@@ -458,7 +588,7 @@ inline bool stopAllBattleNet(bool gracefulFirst) {
         }
         if (!ctx.pids.empty()) {
             EnumWindows(closeBattleNetWindowsProc, (LPARAM)&ctx);
-            ULONGLONG deadline = GetTickCount64() + 2000;
+            ULONGLONG deadline = GetTickCount64() + 2500;
             while (GetTickCount64() < deadline) {
                 if (!isBattleNetClientRunning()) {
                     break;
@@ -474,8 +604,16 @@ inline bool stopAllBattleNet(bool gracefulFirst) {
         }
         std::vector<HANDLE> handles;
         for (const auto &p : procs) {
-            HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, p.pid);
+            HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                                   p.pid);
             if (h) {
+                FILETIME curCt{};
+                if (p.hasCreateTime && getProcessCreateTime(h, curCt) &&
+                    (curCt.dwLowDateTime != p.createTime.dwLowDateTime ||
+                     curCt.dwHighDateTime != p.createTime.dwHighDateTime)) {
+                    CloseHandle(h); // PID reused by another process; skip!
+                    continue;
+                }
                 TerminateProcess(h, 0);
                 handles.push_back(h);
             }
@@ -599,7 +737,28 @@ inline std::vector<RegEntry> collectAllAuthReg() {
     return entries;
 }
 
+inline bool isValidRegValueType(DWORD t) {
+    return t == REG_SZ || t == REG_EXPAND_SZ || t == REG_BINARY || t == REG_DWORD || t == REG_QWORD ||
+           t == REG_MULTI_SZ;
+}
+
+inline bool validateRegEntries(const std::vector<RegEntry> &entries) {
+    if (entries.empty() || entries.size() > 512) {
+        return false;
+    }
+    for (const auto &e : entries) {
+        if (!isAllowedBattleNetRegKey(e.keyPath) || e.valueName.size() > 512 ||
+            !isValidRegValueType(e.valueType) || e.data.size() > 4 * 1024 * 1024) {
+            return false;
+        }
+    }
+    return true;
+}
+
 inline bool saveRegEntriesProtected(const Str &path, const std::vector<RegEntry> &entries) {
+    if (!validateRegEntries(entries)) {
+        return false;
+    }
     std::vector<BYTE> plain;
     auto pushU32 = [&](uint32_t v) {
         const BYTE *p = (const BYTE *)&v;
@@ -633,6 +792,9 @@ inline bool saveRegEntriesProtected(const Str &path, const std::vector<RegEntry>
 
 inline bool loadRegEntriesProtected(const Str &path, std::vector<RegEntry> &out) {
     out.clear();
+    if (isReparsePoint(path)) {
+        return false;
+    }
     std::string raw;
     if (!readAllBytes(path, raw) || raw.empty()) {
         return false;
@@ -681,44 +843,74 @@ inline bool loadRegEntriesProtected(const Str &path, std::vector<RegEntry> &out)
     }
     SecureZeroMemory(dst.pbData, dst.cbData);
     LocalFree(dst.pbData);
-    if (!ok) {
+    if (!ok || !validateRegEntries(out)) {
         out.clear();
+        return false;
     }
-    return ok;
+    return true;
 }
 
-inline void clearBattleNetAuthRegistry(bool backup) {
+inline bool writeRegEntriesStrict(const std::vector<RegEntry> &entries) {
+    if (!validateRegEntries(entries)) {
+        return false;
+    }
+    for (const auto &e : entries) {
+        HKEY hk = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, e.keyPath.c_str(), 0, nullptr, 0, KEY_SET_VALUE, nullptr, &hk,
+                            nullptr) != ERROR_SUCCESS) {
+            return false;
+        }
+        LSTATUS st = RegSetValueExW(hk, e.valueName.c_str(), 0, e.valueType,
+                                    e.data.empty() ? nullptr : e.data.data(), (DWORD)e.data.size());
+        RegCloseKey(hk);
+        if (st != ERROR_SUCCESS) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool clearBattleNetAuthRegistry(bool backup) {
     if (backup) {
         auto entries = collectAllAuthReg();
         if (!entries.empty()) {
             Str bRoot = backupsRootDir();
-            if (!bRoot.empty()) {
-                Str bDir = bRoot + L"\\reg_" + timestampTag();
-                saveRegEntriesProtected(bDir + L"\\auth.dat", entries);
-                pruneBackups(bRoot, L"reg_", 5);
+            if (bRoot.empty()) {
+                return false;
             }
+            Str bDir = bRoot + L"\\reg_" + timestampTag();
+            if (!saveRegEntriesProtected(bDir + L"\\auth.dat", entries)) {
+                return false; // Never wipe live auth when backup fails (M-03)
+            }
+            pruneBackups(bRoot, L"reg_", 5);
         }
     }
     for (const wchar_t *k : AUTH_FULL_KEYS) {
         deleteRegValues(k, nullptr);
     }
     deleteRegValues(LAUNCH_OPTIONS_KEY, LAUNCH_TOKEN_VALUE);
+    return true;
 }
 
 inline bool restoreBattleNetAuthRegistry(const Str &authPath) {
     std::vector<RegEntry> entries;
-    if (!loadRegEntriesProtected(authPath, entries) || entries.empty()) {
+    if (!loadRegEntriesProtected(authPath, entries) || !validateRegEntries(entries)) {
         return false;
     }
-    clearBattleNetAuthRegistry(true);
-    for (const auto &e : entries) {
-        HKEY hk = nullptr;
-        if (RegCreateKeyExW(HKEY_CURRENT_USER, e.keyPath.c_str(), 0, nullptr, 0, KEY_SET_VALUE, nullptr, &hk,
-                            nullptr) == ERROR_SUCCESS) {
-            RegSetValueExW(hk, e.valueName.c_str(), 0, e.valueType, e.data.empty() ? nullptr : e.data.data(),
-                           (DWORD)e.data.size());
-            RegCloseKey(hk);
+    std::vector<RegEntry> prevEntries = collectAllAuthReg();
+    if (!clearBattleNetAuthRegistry(true)) {
+        return false;
+    }
+    if (!writeRegEntriesStrict(entries)) {
+        // Best-effort rollback to previous live auth entries
+        for (const wchar_t *k : AUTH_FULL_KEYS) {
+            deleteRegValues(k, nullptr);
         }
+        deleteRegValues(LAUNCH_OPTIONS_KEY, LAUNCH_TOKEN_VALUE);
+        if (!prevEntries.empty()) {
+            writeRegEntriesStrict(prevEntries);
+        }
+        return false;
     }
     return true;
 }
@@ -740,17 +932,21 @@ inline bool hasLiveAuthToCapture() {
 }
 
 inline bool isSessionDirUsable(const Str &dir) {
-    if (dir.empty() || !dirExists(dir)) {
+    if (dir.empty() || !dirExists(dir) || isReparsePoint(dir)) {
         return false;
     }
     if (!fileExists(dir + L"\\captured.ok") || !fileExists(dir + L"\\Battle.net.config")) {
         return false;
     }
     Str authPath = dir + L"\\Registry\\auth.dat";
-    if (!fileExists(authPath)) {
+    std::vector<RegEntry> entries;
+    if (!fileExists(authPath) || !loadRegEntriesProtected(authPath, entries)) {
         return false;
     }
     Str local = dir + L"\\Local";
+    if (isReparsePoint(local)) {
+        return false;
+    }
     return hasAnyFile(local + L"\\Account") || hasAnyFile(local + L"\\BrowserCaches") ||
            hasAnyFile(local + L"\\Cache") || fileExists(local + L"\\CachedData.db");
 }
@@ -765,24 +961,80 @@ inline void refreshSnapshotFlags(Model &m) {
     }
 }
 
-inline void deleteAccountSnapshot(const Str &id) {
+inline bool deleteAccountSnapshot(const Str &id) {
     Str dir = sessionDirFor(id);
-    if (!dir.empty()) {
-        deleteDirRecursive(dir);
+    if (dir.empty()) {
+        return false;
     }
+    bool ok = deleteDirRecursive(dir);
+    deleteDirRecursive(dir + L".cand");
+    deleteDirRecursive(dir + L".bak");
+    deleteDirRecursive(dir + L".imp");
+    return ok && !dirExists(dir);
 }
 
-inline void clearBattleNetLocalState(bool backupAccount) {
-    Str local = bnetLocalDir();
-    if (local.empty()) {
+// Restores any half-committed <id>.bak snapshot left behind by a crash between rename steps.
+inline void recoverHalfCommittedSessions() {
+    Str root = sessionsRootDir();
+    if (root.empty() || !dirExists(root) || isReparsePoint(root)) {
         return;
     }
-    if (backupAccount && dirExists(local + L"\\Account")) {
-        Str bRoot = backupsRootDir();
-        if (!bRoot.empty()) {
-            copyDirBestEffort(local + L"\\Account", bRoot + L"\\local_" + timestampTag() + L"\\Account");
-            pruneBackups(bRoot, L"local_", 5);
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((root + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+            (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) || !wcscmp(fd.cFileName, L".") ||
+            !wcscmp(fd.cFileName, L"..")) {
+            continue;
         }
+        Str name = fd.cFileName;
+        if (name.size() > 4 && name.substr(name.size() - 4) == L".bak") {
+            Str base = name.substr(0, name.size() - 4);
+            Str mainDir = root + L"\\" + base;
+            Str bakDir = root + L"\\" + name;
+            if (!dirExists(mainDir) && isSessionDirUsable(bakDir)) {
+                MoveFileW(bakDir.c_str(), mainDir.c_str());
+            } else if (dirExists(mainDir) && isSessionDirUsable(mainDir)) {
+                deleteDirRecursive(bakDir);
+            }
+        } else if ((name.size() > 5 && name.substr(name.size() - 5) == L".cand") ||
+                   (name.size() > 4 && name.substr(name.size() - 4) == L".imp")) {
+            deleteDirRecursive(root + L"\\" + name);
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
+inline bool clearBattleNetLocalState(bool backupAccount) {
+    Str local = bnetLocalDir();
+    if (local.empty()) {
+        return false;
+    }
+    if (backupAccount && (dirExists(local + L"\\Account") || fileExists(local + L"\\CachedData.db") ||
+                          fileExists(bnetConfigPath()))) {
+        Str bRoot = backupsRootDir();
+        if (bRoot.empty()) {
+            return false;
+        }
+        Str bDir = bRoot + L"\\local_" + timestampTag();
+        bool bakOk = true;
+        if (dirExists(local + L"\\Account") && !isReparsePoint(local + L"\\Account")) {
+            bakOk = copyDirBestEffort(local + L"\\Account", bDir + L"\\Account") && bakOk;
+        }
+        if (fileExists(local + L"\\CachedData.db") && !isReparsePoint(local + L"\\CachedData.db")) {
+            bakOk = copyFileBestEffort(local + L"\\CachedData.db", bDir + L"\\CachedData.db") && bakOk;
+        }
+        if (fileExists(bnetConfigPath()) && !isReparsePoint(bnetConfigPath())) {
+            bakOk = copyFileBestEffort(bnetConfigPath(), bDir + L"\\Battle.net.config") && bakOk;
+        }
+        if (!bakOk) {
+            deleteDirRecursive(bDir);
+            return false; // Never wipe live state if backup failed (M-03)
+        }
+        pruneBackups(bRoot, L"local_", 5);
     }
     deleteDirRecursive(local + L"\\Account");
     deleteDirRecursive(local + L"\\BrowserCaches");
@@ -790,6 +1042,7 @@ inline void clearBattleNetLocalState(bool backupAccount) {
     deleteFileBestEffort(local + L"\\CachedData.db");
     deleteFileBestEffort(local + L"\\CachedData.db-wal");
     deleteFileBestEffort(local + L"\\CachedData.db-shm");
+    return true;
 }
 
 // Saves current Battle.net config + local state + auth registry into sessions\<id>.
@@ -873,12 +1126,69 @@ inline bool restoreSessionFrom(const Str &id, Str &errOut) {
         errOut = L"缺少有效登录态快照";
         return false;
     }
+    std::string targetCfg;
+    Json parsedCfg;
+    if (!readAllBytes(srcDir + L"\\Battle.net.config", targetCfg) || !Json::parse(targetCfg, parsedCfg) ||
+        !parsedCfg.isObject()) {
+        errOut = L"快照配置文件损坏，已中止切换";
+        return false;
+    }
+    std::vector<RegEntry> targetAuth;
+    if (!loadRegEntriesProtected(srcDir + L"\\Registry\\auth.dat", targetAuth)) {
+        errOut = L"快照认证无效或已损坏，已中止切换";
+        return false;
+    }
+
     Str local = bnetLocalDir();
     Str srcLocal = srcDir + L"\\Local";
-    clearBattleNetLocalState(true);
+    Str cfgPath = bnetConfigPath();
+    Str rbDir = backupsRootDir() + L"\\rollback_" + timestampTag();
+    bool hasLiveCfg = fileExists(cfgPath) && !isReparsePoint(cfgPath);
+    std::vector<RegEntry> prevAuth = collectAllAuthReg();
+    bool hasRollbackLocal = false;
+    if (ensureDir(rbDir)) {
+        if (hasLiveCfg) {
+            copyFileBestEffort(cfgPath, rbDir + L"\\Battle.net.config");
+        }
+        if (!local.empty() && dirExists(local + L"\\Account") && !isReparsePoint(local + L"\\Account")) {
+            hasRollbackLocal = copyDirBestEffort(local + L"\\Account", rbDir + L"\\Account");
+        }
+        if (!local.empty() && fileExists(local + L"\\CachedData.db") &&
+            !isReparsePoint(local + L"\\CachedData.db")) {
+            copyFileBestEffort(local + L"\\CachedData.db", rbDir + L"\\CachedData.db");
+        }
+    }
+
+    auto rollback = [&]() {
+        if (!local.empty() && hasRollbackLocal) {
+            deleteDirRecursive(local + L"\\Account");
+            copyDirBestEffort(rbDir + L"\\Account", local + L"\\Account");
+            if (fileExists(rbDir + L"\\CachedData.db")) {
+                copyFileBestEffort(rbDir + L"\\CachedData.db", local + L"\\CachedData.db");
+            }
+        }
+        if (!prevAuth.empty()) {
+            for (const wchar_t *k : AUTH_FULL_KEYS) {
+                deleteRegValues(k, nullptr);
+            }
+            deleteRegValues(LAUNCH_OPTIONS_KEY, LAUNCH_TOKEN_VALUE);
+            writeRegEntriesStrict(prevAuth);
+        }
+        if (hasLiveCfg && fileExists(rbDir + L"\\Battle.net.config")) {
+            copyFileBestEffort(rbDir + L"\\Battle.net.config", cfgPath);
+        }
+    };
+
+    if (!clearBattleNetLocalState(true)) {
+        deleteDirRecursive(rbDir);
+        errOut = L"备份当前本地状态失败，已中止切换";
+        return false;
+    }
+
+    bool localOk = true;
     if (!local.empty()) {
         if (dirExists(srcLocal + L"\\Account")) {
-            copyDirBestEffort(srcLocal + L"\\Account", local + L"\\Account");
+            localOk = copyDirBestEffort(srcLocal + L"\\Account", local + L"\\Account") && localOk;
         }
         if (dirExists(srcLocal + L"\\BrowserCaches")) {
             copyDirBestEffort(srcLocal + L"\\BrowserCaches", local + L"\\BrowserCaches");
@@ -886,31 +1196,94 @@ inline bool restoreSessionFrom(const Str &id, Str &errOut) {
         if (dirExists(srcLocal + L"\\Cache")) {
             copyDirBestEffort(srcLocal + L"\\Cache", local + L"\\Cache");
         }
-        copyFileBestEffort(srcLocal + L"\\CachedData.db", local + L"\\CachedData.db");
+        if (fileExists(srcLocal + L"\\CachedData.db")) {
+            localOk =
+                copyFileBestEffort(srcLocal + L"\\CachedData.db", local + L"\\CachedData.db") && localOk;
+        }
         copyFileBestEffort(srcLocal + L"\\CachedData.db-wal", local + L"\\CachedData.db-wal");
         copyFileBestEffort(srcLocal + L"\\CachedData.db-shm", local + L"\\CachedData.db-shm");
     }
+    if (!localOk) {
+        rollback();
+        deleteDirRecursive(rbDir);
+        errOut = L"恢复本地状态失败，已回滚原账号";
+        return false;
+    }
     if (!restoreBattleNetAuthRegistry(srcDir + L"\\Registry\\auth.dat")) {
-        errOut = L"恢复登录认证失败";
+        rollback();
+        deleteDirRecursive(rbDir);
+        errOut = L"恢复登录认证失败，已回滚原账号";
         return false;
     }
-    if (!copyFileBestEffort(srcDir + L"\\Battle.net.config", bnetConfigPath())) {
-        errOut = L"恢复战网配置失败";
+    if (!writeAllBytesAtomic(cfgPath, targetCfg.data(), targetCfg.size())) {
+        rollback();
+        deleteDirRecursive(rbDir);
+        errOut = L"恢复战网配置失败，已回滚原账号";
         return false;
     }
+    deleteDirRecursive(rbDir);
     return true;
 }
 
-inline bool writeCleanRegionConfig(int targetRegion, Str &errOut) {
+inline std::string wideToUtf8(const Str &w) {
+    if (w.empty()) {
+        return {};
+    }
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) {
+        return {};
+    }
+    std::string out((size_t)n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+inline std::vector<Str> detectBattleNetSavedLogins() {
+    std::vector<Str> out;
+    std::string cfg;
+    if (!readAllBytes(bnetConfigPath(), cfg) || cfg.empty()) {
+        return out;
+    }
+    auto names = extractBattleNetSavedAccounts(cfg);
+    out.reserve(names.size());
+    for (const auto &s : names) {
+        int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+        if (n > 0) {
+            Str w((size_t)n, L'\0');
+            MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), n);
+            out.push_back(std::move(w));
+        }
+    }
+    return out;
+}
+
+inline bool writeCleanRegionConfig(int targetRegion, Str &errOut, const Str &prefillLogin = L"") {
     Str cfgPath = bnetConfigPath();
     if (cfgPath.empty()) {
         errOut = L"无法定位战网配置路径";
         return false;
     }
+    if (isReparsePoint(cfgPath)) {
+        errOut = L"战网配置文件异常，已中止写入";
+        return false;
+    }
     std::string existing, updated;
-    readAllBytes(cfgPath, existing);
-    if (!buildCrossRegionLoginConfig(existing, targetRegion, updated)) {
-        errOut = L"生成目标地区配置失败";
+    if (fileExists(cfgPath)) {
+        if (!readAllBytes(cfgPath, existing)) {
+            errOut = L"读取原战网配置失败，已中止";
+            return false;
+        }
+        Str bRoot = backupsRootDir();
+        if (!bRoot.empty()) {
+            Str bDir = bRoot + L"\\cfg_" + timestampTag();
+            if (copyFileBestEffort(cfgPath, bDir + L"\\Battle.net.config")) {
+                pruneBackups(bRoot, L"cfg_", 5);
+            }
+        }
+    }
+    std::string prefillUtf8 = wideToUtf8(prefillLogin);
+    if (!buildCrossRegionLoginConfig(existing, targetRegion, updated, prefillUtf8)) {
+        errOut = L"战网配置文件损坏，已中止以免丢失游戏配置";
         return false;
     }
     if (!writeAllBytesAtomic(cfgPath, updated.data(), updated.size())) {

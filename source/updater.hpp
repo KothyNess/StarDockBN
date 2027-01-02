@@ -51,15 +51,19 @@ inline bool parseLatestReleaseJson(std::string_view body, std::string_view curre
     if (!tag || !tag->isString() || tag->sval.empty()) {
         return false;
     }
+    std::string cleanTag = sanitizeReleaseTag(tag->sval);
+    if (cleanTag.empty()) {
+        return false;
+    }
     out.networkOk = true;
-    out.latestTag = utf8ToWideUpdate(tag->sval);
+    out.latestTag = utf8ToWideUpdate(cleanTag);
     std::string url = UPDATE_FALLBACK_URL;
     if (const auto *html = root.find("html_url");
         html && html->isString() && isSafeReleaseUrl(html->sval, UPDATE_SAFE_URL_PREFIX)) {
         url = html->sval;
     }
     out.releaseUrl = utf8ToWideUpdate(url);
-    out.hasUpdate = isNewerVersion(currentVersion, tag->sval);
+    out.hasUpdate = isNewerVersion(currentVersion, cleanTag);
     return true;
 }
 
@@ -73,6 +77,8 @@ inline UpdateResult checkLatestRelease(std::string_view currentVersion) {
         return res;
     }
     WinHttpSetTimeouts(hSess, 5000, 5000, 5000, 8000);
+    DWORD secProto = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | 0x00002000u; // TLS 1.2 + TLS 1.3
+    WinHttpSetOption(hSess, WINHTTP_OPTION_SECURE_PROTOCOLS, &secProto, sizeof(secProto));
 
     HINTERNET hConn = WinHttpConnect(hSess, L"api.github.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
     if (!hConn) {
@@ -88,6 +94,8 @@ inline UpdateResult checkLatestRelease(std::string_view currentVersion) {
         WinHttpCloseHandle(hSess);
         return res;
     }
+    DWORD redirPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    WinHttpSetOption(hReq, WINHTTP_OPTION_REDIRECT_POLICY, &redirPolicy, sizeof(redirPolicy));
 
     const wchar_t *hdrs = L"Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n";
     WinHttpAddRequestHeaders(hReq, hdrs, (DWORD)wcslen(hdrs), WINHTTP_ADDREQ_FLAG_ADD);

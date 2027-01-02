@@ -20,8 +20,8 @@
 
 namespace star {
 
-constexpr const char *APP_VERSION = "0.5.1";
-constexpr wchar_t APP_VERSION_W[] = L"0.5.1";
+constexpr const char *APP_VERSION = "0.5.2";
+constexpr wchar_t APP_VERSION_W[] = L"0.5.2";
 
 constexpr UINT WM_SYNC = WM_APP + 1;
 constexpr UINT WM_TRAY = WM_APP + 2;
@@ -47,9 +47,10 @@ Model model;
 NOTIFYICONDATAW tray{};
 UINT shellRestart{};
 bool paused = false, showFloat = true, launching = false, syncPending = false;
-bool trayAdded = false, autostartLaunch = false;
+bool trayAdded = false, autostartLaunch = false, autoUpdate = true;
 int trayRetries = 0, accountRetries = 0;
 DWORD targetPID = 0;
+HANDLE opThread = nullptr, updateThread = nullptr;
 
 struct UpdateState {
     bool checking = false;
@@ -154,10 +155,14 @@ void beginUpdateCheck() {
     if (updateState.checking || !hub) {
         return;
     }
+    if (updateThread) {
+        CloseHandle(updateThread);
+        updateThread = nullptr;
+    }
     updateState.checking = true;
     HANDLE h = CreateThread(nullptr, 0, updateWorkerThread, hub, 0, nullptr);
     if (h) {
-        CloseHandle(h);
+        updateThread = h;
     } else {
         updateState.checking = false;
     }
@@ -212,7 +217,8 @@ void syncActivationStyle() {
 }
 
 void layoutFields(bool rebuild = false) {
-    bool visible = bar.mode == DockMode::Docked && model.page == Page::Edit && !bar.pos.tab && bar.shown;
+    bool visible =
+        !model.busy && bar.mode == DockMode::Docked && model.page == Page::Edit && !bar.pos.tab && bar.shown;
     syncActivationStyle();
     float s = bar.pos.scale;
     auto sc = [s](int n) { return (int)std::lround(n * s); };
@@ -261,8 +267,17 @@ void beginEdit(int i) {
     }
     int detected = i < 0 ? detectCurrentBattleNetRegion() : -1;
     model.beginEdit(i, detected);
-    SetWindowTextW(fields[0], i < 0 ? L"" : model.accounts[i].label.c_str());
-    SetWindowTextW(fields[1], i < 0 ? L"" : model.accounts[i].login.c_str());
+    Str initLabel = i < 0 ? L"" : model.accounts[i].label;
+    Str initLogin = i < 0 ? L"" : model.accounts[i].login;
+    if (i < 0) {
+        auto saved = detectBattleNetSavedLogins();
+        if (!saved.empty()) {
+            initLogin = sanitizeLogin(saved[0]);
+            initLabel = sanitizeLabel(suggestLabelFromLogin(initLogin, model.defaultRegion), L"战网账号");
+        }
+    }
+    SetWindowTextW(fields[0], initLabel.c_str());
+    SetWindowTextW(fields[1], initLogin.c_str());
     layoutFields(true);
     refresh();
     SetForegroundWindow(bar.hwnd);
@@ -336,8 +351,10 @@ struct OpTask {
     OpKind kind = OpKind::Switch;
     Str targetId;
     Str targetLabel;
+    Str targetLogin;
     int targetRegion = 0;
     Str leavingId;
+    Str leavingLogin;
     int leavingRegion = -1;
     Str importDir;
     std::vector<Profile> existingAccounts;
@@ -370,20 +387,32 @@ DWORD WINAPI workerThread(void *raw) {
     res->notifyBalloon = t->notifyBalloon;
 
     Str exe = findBattleNetExe();
-    auto maybeRefreshLeaving = [&](bool &alreadyStopped) {
+    auto maybeRefreshLeaving = [&](bool &alreadyStopped) -> bool {
         if (t->leavingId.empty() || t->leavingId == t->targetId || t->leavingRegion < 0) {
-            return;
+            return true;
         }
         int curReg = detectCurrentBattleNetRegion();
         if (curReg != t->leavingRegion) {
-            return;
+            return true;
+        }
+        // M-09: Verify live Battle.net identity matches leavingLogin before overwriting leavingId's snapshot.
+        if (!t->leavingLogin.empty()) {
+            auto saved = detectBattleNetSavedLogins();
+            if (!saved.empty() && lower(saved[0]) != lower(t->leavingLogin)) {
+                return true; // User manually switched accounts in Battle.net; never overwrite wrong slot!
+            }
         }
         postProgress(t->owner, L"正在备份当前号登录态…");
-        if (stopAllBattleNet(true)) {
-            alreadyStopped = true;
-            Str ignored;
-            captureStoppedSessionTo(t->leavingId, ignored);
+        if (!stopAllBattleNet(true)) {
+            return false;
         }
+        alreadyStopped = true;
+        Str capErr;
+        if (!captureStoppedSessionTo(t->leavingId, capErr)) {
+            // Do not silently destroy unbacked live state if leaving backup failed
+            return false;
+        }
+        return true;
     };
 
     if (t->kind == OpKind::Capture) {
@@ -397,7 +426,7 @@ DWORD WINAPI workerThread(void *raw) {
                 res->ok = false;
                 res->message = L"未能完全关闭战网进程，请重试";
             } else {
-                postProgress(t->owner, L"正在加密保存登录态…");
+                postProgress(t->owner, L"正在保存快照（认证已加密）…");
                 Str err;
                 if (captureStoppedSessionTo(t->targetId, err)) {
                     res->ok = true;
@@ -415,82 +444,241 @@ DWORD WINAPI workerThread(void *raw) {
         }
     } else if (t->kind == OpKind::Switch) {
         bool stopped = false;
-        maybeRefreshLeaving(stopped);
-        if (!stopped) {
-            postProgress(t->owner, L"正在关闭战网…");
-            stopped = stopAllBattleNet(false);
-        }
-        if (!stopped) {
+        if (!maybeRefreshLeaving(stopped)) {
             res->ok = false;
-            res->message = L"未能关闭战网进程，请稍后重试";
+            res->message = L"备份当前号失败，已中止切换";
         } else {
-            Str err;
-            if (hasUsableSnapshot(t->targetId)) {
-                postProgress(t->owner, L"正在恢复目标账号登录态…");
-                if (restoreSessionFrom(t->targetId, err)) {
-                    postProgress(t->owner, L"正在启动战网…");
-                    bool launched = launchBattleNet(exe);
-                    res->ok = launched;
-                    res->newActiveId = t->targetId;
-                    res->message = launched ? (L"已切换至「" + t->targetLabel + L"」")
-                                            : L"登录态已恢复，但未找到战网程序，请手动打开";
-                } else {
-                    res->ok = false;
-                    res->message = err;
-                }
+            if (!stopped) {
+                postProgress(t->owner, L"正在关闭战网…");
+                stopped = stopAllBattleNet(false);
+            }
+            if (!stopped) {
+                res->ok = false;
+                res->message = L"未能关闭战网进程，请稍后重试";
             } else {
-                postProgress(t->owner, L"正在打开目标区服登录页…");
-                clearBattleNetLocalState(true);
-                clearBattleNetAuthRegistry(true);
-                if (writeCleanRegionConfig(t->targetRegion, err)) {
-                    postProgress(t->owner, L"正在启动战网…");
-                    bool launched = launchBattleNet(exe);
-                    res->ok = launched;
-                    res->newActiveId = t->targetId;
-                    res->message =
-                        launched
-                            ? (L"已打开" + Str(regions[t->targetRegion]) + L"登录页，登录后点「保存当前态」")
-                            : L"已重置区服配置，请手动打开战网登录";
+                Str err;
+                if (hasUsableSnapshot(t->targetId)) {
+                    postProgress(t->owner, L"正在恢复目标账号登录态…");
+                    if (restoreSessionFrom(t->targetId, err)) {
+                        postProgress(t->owner, L"正在启动战网…");
+                        bool launched = launchBattleNet(exe);
+                        res->ok = launched;
+                        res->newActiveId = t->targetId;
+                        res->message = launched ? (L"已切换至「" + t->targetLabel + L"」")
+                                                : L"登录态已恢复，但未找到战网程序，请手动打开";
+                    } else {
+                        res->ok = false;
+                        res->message = err;
+                    }
                 } else {
-                    res->ok = false;
-                    res->message = err;
+                    postProgress(t->owner, L"正在打开目标区服登录页…");
+                    if (!clearBattleNetLocalState(true) || !clearBattleNetAuthRegistry(true)) {
+                        res->ok = false;
+                        res->message = L"备份当前状态失败，已中止清理";
+                    } else if (writeCleanRegionConfig(t->targetRegion, err, t->targetLogin)) {
+                        postProgress(t->owner, L"正在启动战网…");
+                        bool launched = launchBattleNet(exe);
+                        res->ok = launched;
+                        res->newActiveId = t->targetId;
+                        res->message =
+                            launched
+                                ? (L"已打开" + Str(regions[t->targetRegion]) + L"登录页，登录后点「保存当前态」")
+                                : L"已重置区服配置，请手动打开战网登录";
+                    } else {
+                        res->ok = false;
+                        res->message = err;
+                    }
                 }
             }
         }
     } else if (t->kind == OpKind::LoginNew) {
         bool stopped = false;
-        maybeRefreshLeaving(stopped);
-        if (!stopped) {
-            postProgress(t->owner, L"正在关闭战网…");
-            stopped = stopAllBattleNet(false);
-        }
-        if (!stopped) {
+        if (!maybeRefreshLeaving(stopped)) {
             res->ok = false;
-            res->message = L"未能关闭战网进程，请稍后重试";
+            res->message = L"备份当前号失败，已中止清理";
         } else {
-            postProgress(t->owner, L"正在清空会话并写入区服配置…");
-            clearBattleNetLocalState(true);
-            clearBattleNetAuthRegistry(true);
-            Str err;
-            if (writeCleanRegionConfig(t->targetRegion, err)) {
-                postProgress(t->owner, L"正在启动战网…");
-                bool launched = launchBattleNet(exe);
-                res->ok = launched;
-                res->clearActive = true;
-                res->message =
-                    launched ? (L"已打开" + Str(regions[t->targetRegion]) + L"登录页，登录后点「＋」保存")
-                             : L"已清空登录态，请手动打开战网登录";
-            } else {
+            if (!stopped) {
+                postProgress(t->owner, L"正在关闭战网…");
+                stopped = stopAllBattleNet(false);
+            }
+            if (!stopped) {
                 res->ok = false;
-                res->message = err;
+                res->message = L"未能关闭战网进程，请稍后重试";
+            } else {
+                postProgress(t->owner, L"正在清空会话并写入区服配置…");
+                Str err;
+                if (!clearBattleNetLocalState(true) || !clearBattleNetAuthRegistry(true)) {
+                    res->ok = false;
+                    res->message = L"备份当前状态失败，已中止清理";
+                } else if (writeCleanRegionConfig(t->targetRegion, err)) {
+                    postProgress(t->owner, L"正在启动战网…");
+                    bool launched = launchBattleNet(exe);
+                    res->ok = launched;
+                    res->clearActive = true;
+                    res->message =
+                        launched ? (L"已打开" + Str(regions[t->targetRegion]) + L"登录页，登录后点「＋」保存")
+                                 : L"已清空登录态，请手动打开战网登录";
+                } else {
+                    res->ok = false;
+                    res->message = err;
+                }
             }
         }
-    } else if (t->kind == OpKind::ImportAuto || t->kind == OpKind::ImportFolder) {
-        postProgress(t->owner, t->kind == OpKind::ImportAuto ? L"正在扫描本机已有账号数据…"
-                                                             : L"正在读取并导入所选目录…");
-        ImportSummary sum = t->kind == OpKind::ImportAuto
-                                ? autoImportLocalData(t->existingAccounts)
-                                : importFromDirectory(t->importDir, t->existingAccounts);
+    } else if (t->kind == OpKind::ImportAuto) {
+        postProgress(t->owner, L"正在读取战网客户端本机账号…");
+        auto savedLogins = detectBattleNetSavedLogins();
+        int curRegion = detectCurrentBattleNetRegion();
+        if (curRegion < 0) {
+            curRegion = 0;
+        }
+        bool hasLive = hasLiveAuthToCapture();
+        if (!hasLive && savedLogins.empty()) {
+            res->ok = false;
+            res->message = L"未检测到战网已登录或记住的账号，请先登录战网";
+        } else {
+            std::vector<Profile> merged = t->existingAccounts;
+            int added = 0, updated = 0, capturedSnaps = 0, histAdded = 0;
+            Str activeTargetId;
+
+            auto findByLogin = [&](const Str &login) -> int {
+                if (login.empty()) {
+                    return -1;
+                }
+                Str low = lower(login);
+                for (int i = 0; i < (int)merged.size(); ++i) {
+                    if (!merged[i].login.empty() && lower(merged[i].login) == low) {
+                        return i;
+                    }
+                }
+                return -1;
+            };
+            auto makeUniqueLabel = [&](const Str &base) -> Str {
+                Str cand = sanitizeLabel(base, L"战网账号");
+                auto exists = [&](const Str &s) {
+                    Str low = lower(s);
+                    for (const auto &p : merged) {
+                        if (lower(p.label) == low) {
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+                if (!exists(cand)) {
+                    return cand;
+                }
+                for (int k = 2; k <= 99; ++k) {
+                    Str suf = L" " + std::to_wstring(k);
+                    Str cut = cand;
+                    if (cut.size() + suf.size() > 24) {
+                        cut.resize(24 - suf.size());
+                    }
+                    if (!exists(cut + suf)) {
+                        return cut + suf;
+                    }
+                }
+                return cand;
+            };
+
+            // 1. Current active Battle.net account (first MRU entry in SavedAccountNames, or live session)
+            if (hasLive) {
+                Str curLogin = savedLogins.empty() ? Str() : sanitizeLogin(savedLogins[0]);
+                int idx = findByLogin(curLogin);
+                if (idx < 0 && !t->leavingId.empty() && curLogin.empty()) {
+                    for (int i = 0; i < (int)merged.size(); ++i) {
+                        if (merged[i].id == t->leavingId) {
+                            idx = i;
+                            break;
+                        }
+                    }
+                }
+                if (idx < 0) {
+                    if ((int)merged.size() < MAX_ACCOUNTS) {
+                        Profile p;
+                        p.id = generateAccountId();
+                        p.login = curLogin;
+                        p.region = curRegion;
+                        p.label = makeUniqueLabel(suggestLabelFromLogin(curLogin, curRegion));
+                        p.art = (int)(merged.size() % 5);
+                        idx = (int)merged.size();
+                        merged.push_back(std::move(p));
+                        ++added;
+                    }
+                } else {
+                    if (merged[idx].login.empty() && !curLogin.empty()) {
+                        merged[idx].login = curLogin;
+                    }
+                    merged[idx].region = curRegion;
+                    ++updated;
+                }
+
+                if (idx >= 0) {
+                    activeTargetId = merged[idx].id;
+                    bool wasRunning = isBattleNetRunning();
+                    postProgress(t->owner, L"正在关闭战网以采集当前登录态…");
+                    if (stopAllBattleNet(true)) {
+                        postProgress(t->owner, L"正在保存快照（认证已加密）…");
+                        Str err;
+                        if (captureStoppedSessionTo(activeTargetId, err)) {
+                            capturedSnaps = 1;
+                        }
+                        if (wasRunning) {
+                            postProgress(t->owner, L"正在重新打开战网…");
+                            launchBattleNet(exe);
+                        }
+                    }
+                }
+            }
+
+            // 2. Remaining remembered accounts in Battle.net.config (pre-filled for one-click login + capture)
+            size_t startIdx = (hasLive && !savedLogins.empty()) ? 1 : 0;
+            for (size_t k = startIdx; k < savedLogins.size(); ++k) {
+                if ((int)merged.size() >= MAX_ACCOUNTS) {
+                    break;
+                }
+                Str login = sanitizeLogin(savedLogins[k]);
+                if (login.empty() || findByLogin(login) >= 0) {
+                    continue;
+                }
+                Profile p;
+                p.id = generateAccountId();
+                p.login = login;
+                p.region = curRegion;
+                p.label = makeUniqueLabel(suggestLabelFromLogin(login, curRegion));
+                p.art = (int)(merged.size() % 5);
+                merged.push_back(std::move(p));
+                ++added;
+                ++histAdded;
+            }
+
+            if (added > 0 || updated > 0 || capturedSnaps > 0) {
+                res->ok = true;
+                res->hasMergedAccounts = true;
+                res->importedAdded = added;
+                res->mergedAccounts = std::move(merged);
+                if (!activeTargetId.empty() && capturedSnaps > 0) {
+                    res->newActiveId = activeTargetId;
+                }
+                if (capturedSnaps > 0 && histAdded > 0) {
+                    res->message = L"已采集当前战网号，另导入 " + std::to_wstring(histAdded) +
+                                   L" 个历史账号（点「去登录」补采）";
+                } else if (capturedSnaps > 0 && added > 0) {
+                    res->message = L"已直接导入当前战网账号并采集免密登录态";
+                } else if (capturedSnaps > 0) {
+                    res->message = L"已用当前战网刷新该账号的免密登录态";
+                } else if (histAdded > 0) {
+                    res->message = L"已导入 " + std::to_wstring(histAdded) +
+                                   L" 个战网历史账号（登录后即可保存免密态）";
+                } else {
+                    res->message = L"战网账号列表已更新，未能采集登录态，请确认已登录战网主界面";
+                }
+            } else {
+                res->ok = false;
+                res->message = L"战网中记住的账号均已存在于列表";
+            }
+        }
+    } else if (t->kind == OpKind::ImportFolder) {
+        postProgress(t->owner, L"正在读取并导入所选目录…");
+        ImportSummary sum = importFromDirectory(t->importDir, t->existingAccounts);
         if (sum.added > 0 || sum.updated > 0) {
             res->ok = true;
             res->hasMergedAccounts = true;
@@ -527,14 +715,20 @@ void startOp(OpTask *task, const wchar_t *initialStatus) {
         delete task;
         return;
     }
+    if (opThread) {
+        CloseHandle(opThread);
+        opThread = nullptr;
+    }
     model.busy = true;
+    layoutFields();
     note(initialStatus, 0);
     HANDLE h = CreateThread(nullptr, 0, workerThread, task, 0, nullptr);
     if (h) {
-        CloseHandle(h);
+        opThread = h;
     } else {
         delete task;
         model.busy = false;
+        layoutFields();
         note(L"启动后台任务失败，请重试");
     }
 }
@@ -579,17 +773,22 @@ void beginSwitch(int idx, bool notifyBalloon = false) {
     task->kind = OpKind::Switch;
     task->targetId = model.accounts[idx].id;
     task->targetLabel = model.accounts[idx].label;
+    task->targetLogin = model.accounts[idx].login;
     task->targetRegion = model.accounts[idx].region;
     if (model.active >= 0 && model.active < (int)model.accounts.size()) {
         task->leavingId = model.accounts[model.active].id;
+        task->leavingLogin = model.accounts[model.active].login;
         task->leavingRegion = model.accounts[model.active].region;
     }
     task->notifyBalloon = notifyBalloon;
+    if (model.page != Page::List) {
+        leavePage();
+    }
     startOp(task, L"正在切换账号…");
 }
 
 void beginLoginNew(int targetRegion, bool notifyBalloon = false) {
-    if (model.busy || targetRegion < 0 || targetRegion > 3) {
+    if (model.busy || model.locked || targetRegion < 0 || targetRegion > 3) {
         return;
     }
     auto *task = new OpTask();
@@ -598,9 +797,13 @@ void beginLoginNew(int targetRegion, bool notifyBalloon = false) {
     task->targetRegion = targetRegion;
     if (model.active >= 0 && model.active < (int)model.accounts.size()) {
         task->leavingId = model.accounts[model.active].id;
+        task->leavingLogin = model.accounts[model.active].login;
         task->leavingRegion = model.accounts[model.active].region;
     }
     task->notifyBalloon = notifyBalloon;
+    if (model.page != Page::List) {
+        leavePage();
+    }
     startOp(task, L"正在准备新号登录页…");
 }
 
@@ -608,13 +811,20 @@ void beginImport(bool autoScan, const Str &dir = L"", bool notifyBalloon = false
     if (model.busy || model.locked) {
         return;
     }
+    if (model.page != Page::List && model.page != Page::Import) {
+        leavePage();
+    }
     auto *task = new OpTask();
     task->owner = hub;
     task->kind = autoScan ? OpKind::ImportAuto : OpKind::ImportFolder;
     task->importDir = dir;
     task->existingAccounts = model.accounts;
+    if (model.active >= 0 && model.active < (int)model.accounts.size()) {
+        task->leavingId = model.accounts[model.active].id;
+        task->leavingLogin = model.accounts[model.active].login;
+    }
     task->notifyBalloon = notifyBalloon;
-    startOp(task, autoScan ? L"正在扫描本机数据…" : L"正在导入账号数据…");
+    startOp(task, autoScan ? L"正在读取战网已登录账号…" : L"正在导入备份目录…");
 }
 
 void beginImportFolderDialog(bool notifyBalloon = false) {
@@ -628,6 +838,9 @@ void beginImportFolderDialog(bool notifyBalloon = false) {
 }
 
 void save(bool del) {
+    if (model.busy || model.locked) {
+        return;
+    }
     auto a = model.accounts;
     int i = model.editing;
     bool isNew = !del && i < 0;
@@ -637,6 +850,10 @@ void save(bool del) {
             return;
         }
         removedId = a[i].id;
+        if (!removedId.empty() && !deleteAccountSnapshot(removedId)) {
+            warn(L"快照文件被占用，删除失败");
+            return;
+        }
         a.erase(a.begin() + i);
     } else {
         Str id = isNew ? generateAccountId() : a[i].id;
@@ -647,9 +864,19 @@ void save(bool del) {
             return;
         }
         if (!valid(p)) {
-            warn(L"备注或账号包含不支持的字符");
+            warn(L"备注或账号含不支持字符（勿含逗号）");
             SetFocus(fields[1]);
             return;
+        }
+        if (isNew && !p.login.empty()) {
+            Str lowLogin = lower(p.login);
+            for (const auto &existing : a) {
+                if (!existing.login.empty() && lower(existing.login) == lowLogin) {
+                    warn(L"该账号已在列表中，可直接更新");
+                    SetFocus(fields[1]);
+                    return;
+                }
+            }
         }
         if (isNew && !hasLiveAuthToCapture()) {
             warn(L"请先在战网登录成功后再保存");
@@ -670,17 +897,18 @@ void save(bool del) {
         warn(L"无法写入本地文件，记录未更改");
         return;
     }
-    if (del && !removedId.empty()) {
-        deleteAccountSnapshot(removedId);
-    }
     model.accounts.swap(a);
     model.activeId = nextActive;
     model.syncActiveIndex();
     refreshSnapshotFlags(model);
-    model.select(i);
+    if (del) {
+        model.clampSelection();
+    } else {
+        model.select(i);
+    }
     leavePage();
     if (del) {
-        note(L"本机记录和快照已删除", 2500);
+        note(L"账号记录与快照已删除", 2500);
     } else if (isNew) {
         beginCapture(i, true);
     } else {
@@ -703,14 +931,17 @@ void triggerLaunchFromFloat() {
 }
 
 void action(int id, bool dbl) {
-    if (id == LaunchBNet) {
-        triggerLaunchFromFloat();
-        return;
-    }
-    if (id == HideFloat) {
-        showFloat = false;
-        setShowFloat(false);
-        syncSoon();
+    if (bar.mode == DockMode::Launcher) {
+        if (id == LaunchBNet) {
+            triggerLaunchFromFloat();
+            return;
+        }
+        if (id == HideFloat) {
+            showFloat = false;
+            setShowFloat(false);
+            syncSoon();
+            return;
+        }
         return;
     }
     if (id == Toggle) {
@@ -996,6 +1227,8 @@ LRESULT CALLBACK dockProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         return (LRESULT)inputBrush;
     case WM_DPICHANGED:
     case WM_DISPLAYCHANGE:
+        syncSoon();
+        break;
     case WM_ACTIVATE:
         if (LOWORD(wp) != WA_INACTIVE && bar.mode == DockMode::Docked && anchor && IsWindow(anchor) &&
             IsWindowVisible(anchor) && !IsIconic(anchor)) {
@@ -1247,6 +1480,9 @@ void attach(HWND w, DWORD pid) {
 void hideBar() {
     KillTimer(hub, ANIM);
     bar.anim.active = false;
+    if (bar.mode == DockMode::Animating) {
+        bar.mode = DockMode::Launcher;
+    }
     if (bar.shown) {
         ShowWindow(bar.hwnd, SW_HIDE);
         bar.shown = false;
@@ -1318,6 +1554,7 @@ void stepAnimation() {
         bar.anim.active = false;
         bar.mode = bar.anim.toDocked ? DockMode::Docked : DockMode::Launcher;
         syncActivationStyle();
+        refresh();
         syncSoon();
     }
 }
@@ -1561,19 +1798,17 @@ void trayMenu() {
         }
         AppendMenuW(menu, MF_POPUP, (UINT_PTR)sub, L"快速切换账号");
     }
-    if (!model.busy) {
+    if (!model.busy && !model.locked) {
         HMENU regSub = CreatePopupMenu();
         for (int r = 0; r < 4; ++r) {
             Str item = Str(regions[r]) + L" (" + codes[r] + L")";
             AppendMenuW(regSub, MF_STRING, 200 + r, item.c_str());
         }
         AppendMenuW(menu, MF_POPUP, (UINT_PTR)regSub, L"登录新号 / 切区");
-        if (!model.locked) {
-            HMENU impSub = CreatePopupMenu();
-            AppendMenuW(impSub, MF_STRING, 300, L"自动扫描本机已有数据");
-            AppendMenuW(impSub, MF_STRING, 301, L"手动选择文件夹导入…");
-            AppendMenuW(menu, MF_POPUP, (UINT_PTR)impSub, L"导入本地账号数据");
-        }
+        HMENU impSub = CreatePopupMenu();
+        AppendMenuW(impSub, MF_STRING, 300, L"一键导入战网已登录账号");
+        AppendMenuW(impSub, MF_STRING, 301, L"手动选择本地备份文件夹…");
+        AppendMenuW(menu, MF_POPUP, (UINT_PTR)impSub, L"导入战网 / 备份数据");
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | (showFloat ? MF_CHECKED : 0), 8, L"未打开战网时显示浮框");
@@ -1581,6 +1816,7 @@ void trayMenu() {
     AppendMenuW(menu, MF_STRING, 2, L"展开账号侧栏");
     AppendMenuW(menu, MF_STRING | (start ? MF_CHECKED : 0), 3, L"登录 Windows 时启动");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | (autoUpdate ? MF_CHECKED : 0), 13, L"自动检查更新");
     if (updateState.checking) {
         AppendMenuW(menu, MF_STRING | MF_DISABLED, 12, L"正在检查更新…");
     } else if (updateState.hasUpdate && !updateState.latestTag.empty()) {
@@ -1593,7 +1829,8 @@ void trayMenu() {
         AppendMenuW(menu, MF_STRING, 12, L"检查更新");
     }
     AppendMenuW(menu, MF_STRING, 9, L"使用说明");
-    AppendMenuW(menu, MF_STRING, 4, L"退出星渡");
+    AppendMenuW(menu, MF_STRING | (model.busy ? MF_DISABLED : 0), 4,
+                model.busy ? L"退出星渡（操作进行中…）" : L"退出星渡");
 
     POINT p;
     GetCursorPos(&p);
@@ -1648,6 +1885,16 @@ void trayMenu() {
         ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         return;
     }
+    if (id == 13) {
+        autoUpdate = !autoUpdate;
+        setAutoUpdate(autoUpdate);
+        if (autoUpdate) {
+            SetTimer(hub, UPDATE_TIMER, UPDATE_PERIOD_MS, nullptr);
+        } else {
+            KillTimer(hub, UPDATE_TIMER);
+        }
+        return;
+    }
     if (id == 12) {
         beginUpdateCheck();
         return;
@@ -1657,7 +1904,9 @@ void trayMenu() {
         return;
     }
     if (id == 4) {
-        DestroyWindow(hub);
+        if (!model.busy) {
+            DestroyWindow(hub);
+        }
     } else {
         syncSoon();
     }
@@ -1694,8 +1943,10 @@ LRESULT CALLBACK hubProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             paused = false;
             showFloat = true;
             setShowFloat(true);
+            bar.fold = false;
+            bar.expanded = true;
             syncSoon();
-        } else if (lp == WM_RBUTTONUP || lp == WM_LBUTTONUP || lp == WM_CONTEXTMENU) {
+        } else if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) {
             trayMenu();
         }
         return 0;
@@ -1714,12 +1965,19 @@ LRESULT CALLBACK hubProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         std::unique_ptr<OpResult> res((OpResult *)lp);
         model.busy = false;
         if (res) {
+            std::vector<Profile> oldAccounts = model.accounts;
+            Str oldActiveId = model.activeId;
             if (res->hasMergedAccounts) {
                 int prevCount = (int)model.accounts.size();
                 model.accounts.swap(res->mergedAccounts);
+                if (!res->newActiveId.empty()) {
+                    model.activeId = res->newActiveId;
+                }
                 model.syncActiveIndex();
                 refreshSnapshotFlags(model);
-                if (res->importedAdded > 0 && prevCount < (int)model.accounts.size()) {
+                if (!res->newActiveId.empty() && model.active >= 0) {
+                    model.select(model.active);
+                } else if (res->importedAdded > 0 && prevCount < (int)model.accounts.size()) {
                     model.select(prevCount);
                 } else {
                     model.clampSelection();
@@ -1737,14 +1995,24 @@ LRESULT CALLBACK hubProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 model.syncActiveIndex();
                 refreshSnapshotFlags(model);
             }
+            bool persisted = true;
             if (!model.locked) {
-                writeAccounts(model.accounts, model.activeId);
+                persisted = writeAccounts(model.accounts, model.activeId);
+                if (!persisted) {
+                    model.accounts.swap(oldAccounts);
+                    model.activeId = oldActiveId;
+                    model.syncActiveIndex();
+                    refreshSnapshotFlags(model);
+                    model.clampSelection();
+                }
             }
-            note(res->message, 8000);
+            Str finalMsg = persisted ? res->message : L"账号文件写入失败，变更未保存";
+            note(finalMsg, 8000);
             if (res->notifyBalloon && !bar.shown) {
-                balloon(res->message);
+                balloon(finalMsg);
             }
         }
+        layoutFields();
         syncSoon();
         return 0;
     }
@@ -1807,11 +2075,20 @@ LRESULT CALLBACK hubProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             }
             break;
         case UPDATE_TIMER:
-            SetTimer(hub, UPDATE_TIMER, UPDATE_PERIOD_MS, nullptr);
-            beginUpdateCheck();
+            if (autoUpdate) {
+                SetTimer(hub, UPDATE_TIMER, UPDATE_PERIOD_MS, nullptr);
+                beginUpdateCheck();
+            } else {
+                KillTimer(hub, UPDATE_TIMER);
+            }
             break;
         }
         return 0;
+    case WM_QUERYENDSESSION:
+        if (opThread) {
+            WaitForSingleObject(opThread, 5000);
+        }
+        return TRUE;
     case WM_DESTROY:
         KillTimer(hub, ANIM);
         KillTimer(hub, TRAY_RETRY);
@@ -1868,6 +2145,8 @@ int run() {
         SendMessageW(fields[i], EM_SETLIMITTEXT, i ? 160 : 24, 0);
         SendMessageW(fields[i], EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, 0);
     }
+    applyPrivateUserDacl(storagePath());
+    recoverHalfCommittedSessions();
     model.locked = !readAccounts(model);
     refreshSnapshotFlags(model);
     if (model.locked && autostartLaunch) {
@@ -1876,6 +2155,7 @@ int run() {
     }
     reconcileAutostart();
     showFloat = showFloatEnabled();
+    autoUpdate = autoUpdateEnabled();
     bar.hasFloatPos = loadFloatPos(bar.floatX, bar.floatY);
 
     tray.cbSize = sizeof(tray);
@@ -1893,7 +2173,9 @@ int run() {
     minimizeHook = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, nullptr, notify, 0,
                                    0, WINEVENT_OUTOFCONTEXT);
     SetTimer(hub, WATCH, 450, nullptr);
-    SetTimer(hub, UPDATE_TIMER, UPDATE_FIRST_DELAY_MS, nullptr);
+    if (autoUpdate) {
+        SetTimer(hub, UPDATE_TIMER, UPDATE_FIRST_DELAY_MS, nullptr);
+    }
     syncSoon();
     if (!guideSeen() && !autostartLaunch) {
         openGuide();
@@ -1903,6 +2185,9 @@ int run() {
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         if (msg.message == WM_KEYDOWN &&
             (msg.hwnd == fields[0] || msg.hwnd == fields[1] || msg.hwnd == bar.hwnd)) {
+            if (model.busy) {
+                continue;
+            }
             if (msg.wParam == VK_ESCAPE) {
                 if (model.page != Page::List) {
                     action(Back, false);
@@ -1926,6 +2211,16 @@ int run() {
         }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
+    }
+    if (opThread) {
+        WaitForSingleObject(opThread, 5000);
+        CloseHandle(opThread);
+        opThread = nullptr;
+    }
+    if (updateThread) {
+        WaitForSingleObject(updateThread, 3000);
+        CloseHandle(updateThread);
+        updateThread = nullptr;
     }
     if (moveHook) {
         UnhookWinEvent(moveHook);

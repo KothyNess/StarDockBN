@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -105,7 +106,7 @@ struct Json {
     }
 
     static bool parse(std::string_view text, Json &out) {
-        Parser p{text, 0};
+        Parser p{text, 0, 0, 0};
         if (text.size() >= 3 && text.substr(0, 3) == "\xef\xbb\xbf") {
             p.i = 3;
         }
@@ -258,8 +259,14 @@ struct Json {
     }
 
     struct Parser {
+        static constexpr size_t MAX_NODES = 65536;
+        static constexpr size_t MAX_OBJECT_KEYS = 4096;
+        static constexpr size_t MAX_STRING_BYTES = 8 * 1024 * 1024;
+
         std::string_view s;
         size_t i = 0;
+        size_t nodeCount = 0;
+        size_t stringBytes = 0;
 
         void ws() {
             while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) {
@@ -337,6 +344,9 @@ struct Json {
                         if (!hex4(cp)) {
                             return false;
                         }
+                        if (cp >= 0xdc00 && cp <= 0xdfff) {
+                            return false;
+                        }
                         if (cp >= 0xd800 && cp <= 0xdbff) {
                             if (i + 2 > s.size() || s[i] != '\\' || s[i + 1] != 'u') {
                                 return false;
@@ -355,7 +365,46 @@ struct Json {
                         return false;
                     }
                 } else {
-                    out.push_back((char)c);
+                    if (c < 0x80) {
+                        out.push_back((char)c);
+                    } else {
+                        int extra = 0;
+                        uint32_t cp = 0;
+                        uint32_t minCp = 0;
+                        if ((c & 0xe0) == 0xc0) {
+                            extra = 1;
+                            cp = c & 0x1f;
+                            minCp = 0x80;
+                        } else if ((c & 0xf0) == 0xe0) {
+                            extra = 2;
+                            cp = c & 0x0f;
+                            minCp = 0x800;
+                        } else if ((c & 0xf8) == 0xf0) {
+                            extra = 3;
+                            cp = c & 0x07;
+                            minCp = 0x10000;
+                        } else {
+                            return false;
+                        }
+                        if (i + (size_t)extra > s.size()) {
+                            return false;
+                        }
+                        out.push_back((char)c);
+                        for (int k = 0; k < extra; ++k) {
+                            unsigned char cont = (unsigned char)s[i++];
+                            if ((cont & 0xc0) != 0x80) {
+                                return false;
+                            }
+                            cp = (cp << 6) | (cont & 0x3f);
+                            out.push_back((char)cont);
+                        }
+                        if (cp < minCp || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+                            return false;
+                        }
+                    }
+                }
+                if (stringBytes + out.size() > MAX_STRING_BYTES) {
+                    return false;
                 }
             }
             return false;
@@ -394,7 +443,7 @@ struct Json {
             return true;
         }
         bool parseValue(Json &v, int depth) {
-            if (depth > 64) {
+            if (depth > 64 || ++nodeCount > MAX_NODES) {
                 return false;
             }
             ws();
@@ -409,10 +458,15 @@ struct Json {
                 if (eat('}')) {
                     return true;
                 }
+                std::unordered_map<std::string, size_t> keyIndex;
                 for (;;) {
                     ws();
                     std::string key;
                     if (!parseString(key)) {
+                        return false;
+                    }
+                    stringBytes += key.size();
+                    if (stringBytes > MAX_STRING_BYTES) {
                         return false;
                     }
                     ws();
@@ -423,7 +477,16 @@ struct Json {
                     if (!parseValue(child, depth + 1)) {
                         return false;
                     }
-                    v.set(key, std::move(child));
+                    auto it = keyIndex.find(key);
+                    if (it != keyIndex.end()) {
+                        v.obj[it->second].second = std::move(child);
+                    } else {
+                        if (v.obj.size() >= MAX_OBJECT_KEYS) {
+                            return false;
+                        }
+                        keyIndex.emplace(key, v.obj.size());
+                        v.obj.emplace_back(std::move(key), std::move(child));
+                    }
                     ws();
                     if (eat('}')) {
                         return true;
@@ -459,7 +522,11 @@ struct Json {
             if (c == '"') {
                 v = Json{};
                 v.type = Type::String;
-                return parseString(v.sval);
+                if (!parseString(v.sval)) {
+                    return false;
+                }
+                stringBytes += v.sval.size();
+                return stringBytes <= MAX_STRING_BYTES;
             }
             if (s.substr(i, 4) == "true") {
                 i += 4;

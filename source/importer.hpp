@@ -58,17 +58,99 @@ inline Str makeSafeImportId(const Str &prefix, const Str &raw) {
     for (wchar_t c : raw) {
         if ((c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9') || c == L'_' ||
             c == L'-') {
-            cleanRaw.push_back(c);
+            cleanRaw.push_back((c >= L'A' && c <= L'Z') ? (wchar_t)(c + 32) : c);
         }
     }
     if (cleanRaw.empty()) {
         return generateAccountId();
     }
-    Str id = prefix + cleanRaw;
+    Str id = lower(prefix) + cleanRaw;
     if (id.size() > 40) {
         id.resize(40);
     }
     return validId(id) ? id : generateAccountId();
+}
+
+inline bool readAllBytesLimited(const Str &path, std::string &out, size_t maxBytes) {
+    out.clear();
+    if (path.empty() || isReparsePoint(path)) {
+        return false;
+    }
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                           nullptr);
+    if (f == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    BY_HANDLE_FILE_INFORMATION fi{};
+    LARGE_INTEGER sz{};
+    if (!GetFileInformationByHandle(f, &fi) || (fi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+        (fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || !GetFileSizeEx(f, &sz) || sz.QuadPart < 0 ||
+        (uint64_t)sz.QuadPart > maxBytes) {
+        CloseHandle(f);
+        return false;
+    }
+    out.resize((size_t)sz.QuadPart);
+    DWORD got = 0;
+    bool ok =
+        sz.QuadPart == 0 || (ReadFile(f, out.data(), (DWORD)out.size(), &got, nullptr) && got == out.size());
+    CloseHandle(f);
+    if (!ok) {
+        out.clear();
+    }
+    return ok;
+}
+
+inline Str canonicalFullPath(const Str &path) {
+    if (path.empty()) {
+        return {};
+    }
+    DWORD need = GetFullPathNameW(path.c_str(), 0, nullptr, nullptr);
+    if (need == 0 || need > 32768) {
+        return {};
+    }
+    std::vector<wchar_t> buf(need + 1, L'\0');
+    DWORD n = GetFullPathNameW(path.c_str(), need, buf.data(), nullptr);
+    if (n == 0 || n >= need) {
+        return {};
+    }
+    Str out(buf.data(), n);
+    while (out.size() > 3 && (out.back() == L'\\' || out.back() == L'/')) {
+        out.pop_back();
+    }
+    return out;
+}
+
+// Ensures seg is a single safe path segment and resolves to a direct non-reparse-point child of rootDir.
+inline Str resolveDirectChildDir(const Str &rootDir, const Str &seg) {
+    if (!isSafeSinglePathSegment(seg) || isReparsePoint(rootDir)) {
+        return {};
+    }
+    Str rootFull = canonicalFullPath(rootDir);
+    if (rootFull.empty()) {
+        return {};
+    }
+    Str candidate = rootFull + L"\\" + seg;
+    if (!dirExists(candidate) || isReparsePoint(candidate)) {
+        return {};
+    }
+    Str candFull = canonicalFullPath(candidate);
+    if (candFull.empty()) {
+        return {};
+    }
+    Str rootLow = lower(rootFull);
+    if (rootLow.back() != L'\\') {
+        rootLow.push_back(L'\\');
+    }
+    Str candLow = lower(candFull);
+    if (candLow.size() <= rootLow.size() || candLow.compare(0, rootLow.size(), rootLow) != 0) {
+        return {};
+    }
+    // Must be a direct child (no extra backslash after rootLow)
+    if (candLow.find(L'\\', rootLow.size()) != Str::npos) {
+        return {};
+    }
+    return candFull;
 }
 
 inline bool decodeBase64(std::string_view b64, std::vector<BYTE> &out) {
@@ -119,8 +201,8 @@ inline bool parseKManagerRegistryJson(std::string_view jsonText, std::vector<Reg
         if (e.keyPath.empty()) {
             continue;
         }
-        // Only allow Blizzard Battle.net registry paths for safety
-        if (lower(e.keyPath).find(L"software\\blizzard entertainment\\battle.net\\") != 0) {
+        // Only allow Blizzard Battle.net registry paths for safety (M-02)
+        if (!isAllowedBattleNetRegKey(e.keyPath) || e.valueName.size() > 512) {
             continue;
         }
         if (kind == "Binary" || kind == "3") {
@@ -160,27 +242,43 @@ inline bool parseKManagerRegistryJson(std::string_view jsonText, std::vector<Reg
         }
         out.push_back(std::move(e));
     }
-    return !out.empty();
+    if (!validateRegEntries(out)) {
+        out.clear();
+        return false;
+    }
+    return true;
 }
 
-// Imports a KManager-style account directory (<accDir>\Battle.net.config + optional BattleNetSessionState\)
-// into StarDockBN's session directory (re-encrypting registry values with DPAPI).
+// Imports a session snapshot directory (<accDir>\Battle.net.config + auth/local state)
+// into StarDockBN's session directory, strictly validating and re-encrypting registry auth with DPAPI.
 inline bool importSessionDirectory(const Str &srcAccDir, const Str &targetAccountId) {
+    if (srcAccDir.empty() || !dirExists(srcAccDir) || isReparsePoint(srcAccDir)) {
+        return false;
+    }
     Str dstDir = sessionDirFor(targetAccountId);
     if (dstDir.empty()) {
         return false;
     }
     Str srcCfg = srcAccDir + L"\\Battle.net.config";
-    if (!fileExists(srcCfg)) {
+    if (!fileExists(srcCfg) || isReparsePoint(srcCfg)) {
+        return false;
+    }
+    std::string cfgText;
+    Json parsedCfg;
+    if (!readAllBytesLimited(srcCfg, cfgText, 2 * 1024 * 1024) || !Json::parse(cfgText, parsedCfg) ||
+        !parsedCfg.isObject()) {
         return false;
     }
     // Check for session snapshot subfolder (BattleNetSessionState\), native Registry\auth.dat,
     // or flat LoginCache layout (Account/BrowserCaches/Cache/CachedData.db + optional registry-values.json).
     Str kmState = srcAccDir + L"\\BattleNetSessionState";
-    bool hasKmState = dirExists(kmState);
-    bool hasNativeAuth = fileExists(srcAccDir + L"\\Registry\\auth.dat");
-    bool hasFlatReg = fileExists(srcAccDir + L"\\registry-values.json") ||
-                      fileExists(srcAccDir + L"\\Registry\\registry-values.json");
+    bool hasKmState = dirExists(kmState) && !isReparsePoint(kmState);
+    Str nativeAuthPath = srcAccDir + L"\\Registry\\auth.dat";
+    bool hasNativeAuth =
+        !isReparsePoint(srcAccDir + L"\\Registry") && fileExists(nativeAuthPath) && !isReparsePoint(nativeAuthPath);
+    bool hasFlatReg = (!isReparsePoint(srcAccDir + L"\\Registry") &&
+                       fileExists(srcAccDir + L"\\Registry\\registry-values.json")) ||
+                      fileExists(srcAccDir + L"\\registry-values.json");
 
     if (!hasKmState && !hasNativeAuth && !hasFlatReg) {
         return false;
@@ -189,9 +287,11 @@ inline bool importSessionDirectory(const Str &srcAccDir, const Str &targetAccoun
     Str cand = dstDir + L".imp";
     Str bak = dstDir + L".bak";
     deleteDirRecursive(cand);
-    ensureDir(cand);
+    if (!ensureDir(cand)) {
+        return false;
+    }
 
-    if (!copyFileBestEffort(srcCfg, cand + L"\\Battle.net.config")) {
+    if (!writeAllBytesAtomic(cand + L"\\Battle.net.config", cfgText.data(), cfgText.size())) {
         deleteDirRecursive(cand);
         return false;
     }
@@ -200,18 +300,33 @@ inline bool importSessionDirectory(const Str &srcAccDir, const Str &targetAccoun
                               : (dirExists(srcAccDir + L"\\Local") ? (srcAccDir + L"\\Local") : srcAccDir);
     Str dstLocal = cand + L"\\Local";
     ensureDir(dstLocal);
-    if (dirExists(srcLocal)) {
-        copyDirBestEffort(srcLocal + L"\\Account", dstLocal + L"\\Account");
-        copyDirBestEffort(srcLocal + L"\\BrowserCaches", dstLocal + L"\\BrowserCaches");
-        copyDirBestEffort(srcLocal + L"\\Cache", dstLocal + L"\\Cache");
-        copyFileBestEffort(srcLocal + L"\\CachedData.db", dstLocal + L"\\CachedData.db");
-        copyFileBestEffort(srcLocal + L"\\CachedData.db-wal", dstLocal + L"\\CachedData.db-wal");
-        copyFileBestEffort(srcLocal + L"\\CachedData.db-shm", dstLocal + L"\\CachedData.db-shm");
+    CopyBudget budget;
+    if (dirExists(srcLocal) && !isReparsePoint(srcLocal)) {
+        copyDirBestEffort(srcLocal + L"\\Account", dstLocal + L"\\Account", &budget);
+        if (!budget.exceeded) {
+            copyDirBestEffort(srcLocal + L"\\BrowserCaches", dstLocal + L"\\BrowserCaches", &budget);
+        }
+        if (!budget.exceeded) {
+            copyDirBestEffort(srcLocal + L"\\Cache", dstLocal + L"\\Cache", &budget);
+        }
+        if (!budget.exceeded) {
+            copyFileBestEffort(srcLocal + L"\\CachedData.db", dstLocal + L"\\CachedData.db");
+            copyFileBestEffort(srcLocal + L"\\CachedData.db-wal", dstLocal + L"\\CachedData.db-wal");
+            copyFileBestEffort(srcLocal + L"\\CachedData.db-shm", dstLocal + L"\\CachedData.db-shm");
+        }
+    }
+    if (budget.exceeded) {
+        deleteDirRecursive(cand);
+        return false;
     }
 
     bool authOk = false;
     if (hasNativeAuth) {
-        authOk = copyFileBestEffort(srcAccDir + L"\\Registry\\auth.dat", cand + L"\\Registry\\auth.dat");
+        // Never blindly copy native auth.dat: decrypt, validate schema/whitelist/limits, and re-encrypt!
+        std::vector<RegEntry> entries;
+        if (loadRegEntriesProtected(nativeAuthPath, entries)) {
+            authOk = saveRegEntriesProtected(cand + L"\\Registry\\auth.dat", entries);
+        }
     } else {
         Str regPath = hasKmState ? (kmState + L"\\Registry\\registry-values.json")
                                  : (fileExists(srcAccDir + L"\\Registry\\registry-values.json")
@@ -219,7 +334,8 @@ inline bool importSessionDirectory(const Str &srcAccDir, const Str &targetAccoun
                                         : (srcAccDir + L"\\registry-values.json"));
         std::string regJson;
         std::vector<RegEntry> entries;
-        if (readAllBytes(regPath, regJson) && parseKManagerRegistryJson(regJson, entries)) {
+        if (readAllBytesLimited(regPath, regJson, 2 * 1024 * 1024) &&
+            parseKManagerRegistryJson(regJson, entries)) {
             authOk = saveRegEntriesProtected(cand + L"\\Registry\\auth.dat", entries);
         }
     }
@@ -279,66 +395,17 @@ inline int inferRegionFromAccountDir(const Str &accDir) {
 }
 
 inline int findExistingByIdOrLabel(const std::vector<Profile> &list, const Str &id) {
+    Str low = lower(id);
     for (int i = 0; i < (int)list.size(); ++i) {
-        if (list[i].id == id) {
+        if (lower(list[i].id) == low) {
             return i;
         }
     }
     return -1;
 }
 
-inline std::vector<Str> discoverLocalSwitcherDataDirs() {
-    std::vector<Str> dirs;
-    auto pushUnique = [&](const Str &d) {
-        if (d.empty() || !dirExists(d)) {
-            return;
-        }
-        Str low = lower(d);
-        for (const auto &e : dirs) {
-            if (lower(e) == low) {
-                return;
-            }
-        }
-        dirs.push_back(d);
-    };
-    Str local = localAppDataDir();
-    Str roaming = appDataDir();
-    if (!local.empty()) {
-        pushUnique(local + L"\\KManager\\Data");
-        pushUnique(local + L"\\Programs\\KManager\\Data");
-        pushUnique(local + L"\\KManager-RegionSwitch-Test\\Data");
-        pushUnique(local + L"\\Programs\\KManager Beta\\Data");
-        pushUnique(local + L"\\TcNo Account Switcher\\LoginCache\\BattleNet");
-        pushUnique(local + L"\\TcNo Account Switcher\\LoginCache\\Battle.net");
-    }
-    if (!roaming.empty()) {
-        pushUnique(roaming + L"\\KManager\\Data");
-        pushUnique(roaming + L"\\TcNo Account Switcher\\LoginCache\\BattleNet");
-        pushUnique(roaming + L"\\TcNo Account Switcher\\LoginCache\\Battle.net");
-        pushUnique(roaming + L"\\BNetSwitcher");
-    }
-    const wchar_t *uninstallKeys[] = {
-        L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\KManager_is1",
-        L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\KManagerRegionSwitchBeta_is1"};
-    for (const wchar_t *k : uninstallKeys) {
-        wchar_t loc[1024]{};
-        DWORD sz = sizeof(loc);
-        if (RegGetValueW(HKEY_CURRENT_USER, k, L"InstallLocation", RRF_RT_REG_SZ, nullptr, loc, &sz) ==
-                ERROR_SUCCESS ||
-            RegGetValueW(HKEY_LOCAL_MACHINE, k, L"InstallLocation", RRF_RT_REG_SZ, nullptr, loc, &sz) ==
-                ERROR_SUCCESS) {
-            Str base = loc;
-            while (!base.empty() && (base.back() == L'\\' || base.back() == L'/')) {
-                base.pop_back();
-            }
-            pushUnique(base + L"\\Data");
-        }
-    }
-    return dirs;
-}
-
-// Imports accounts and session snapshots from a chosen folder (KManager root or Data dir,
-// StarDockBN backup dir, or a folder containing Battle.net.config subfolders / single account folder).
+// Imports accounts and session snapshots from a chosen backup folder (StarDockBN backup dir,
+// accounts.json/battletags.json directory, or a folder containing Battle.net.config subfolders).
 inline ImportSummary importFromDirectory(const Str &rawDir, const std::vector<Profile> &existing) {
     ImportSummary sum;
     sum.mergedAccounts = existing;
@@ -347,27 +414,38 @@ inline ImportSummary importFromDirectory(const Str &rawDir, const std::vector<Pr
     while (dir.size() > 3 && (dir.back() == L'\\' || dir.back() == L'/')) {
         dir.pop_back();
     }
-    if (dir.empty() || !dirExists(dir)) {
-        sum.error = L"所选目录不存在";
+    if (dir.empty() || !dirExists(dir) || isReparsePoint(dir)) {
+        sum.error = L"所选目录不存在或为异常链接";
         return sum;
     }
 
-    // Descend into standard subfolders if user picked an app root directory.
+    // Descend into standard subfolders if user picked a backup root directory (reject reparse points).
     if (!fileExists(dir + L"\\accounts.json") && !fileExists(dir + L"\\battletags.json")) {
-        if (fileExists(dir + L"\\Data\\accounts.json")) {
-            dir += L"\\Data";
-        } else if (dirExists(dir + L"\\LoginCache\\BattleNet")) {
-            dir += L"\\LoginCache\\BattleNet";
-        } else if (dirExists(dir + L"\\LoginCache\\Battle.net")) {
-            dir += L"\\LoginCache\\Battle.net";
+        Str dataChild = resolveDirectChildDir(dir, L"Data");
+        if (!dataChild.empty() && fileExists(dataChild + L"\\accounts.json")) {
+            dir = dataChild;
+        } else {
+            Str lcChild = resolveDirectChildDir(dir, L"LoginCache");
+            if (!lcChild.empty()) {
+                Str b1 = resolveDirectChildDir(lcChild, L"BattleNet");
+                Str b2 = resolveDirectChildDir(lcChild, L"Battle.net");
+                if (!b1.empty()) {
+                    dir = b1;
+                } else if (!b2.empty()) {
+                    dir = b2;
+                }
+            }
         }
     }
     sum.sourceUsed = dir;
 
-    auto mergeOne = [&](const Str &id, const Str &label, const Str &login, int region, const Str &accDir) {
-        int idx = findExistingByIdOrLabel(sum.mergedAccounts, id);
+    auto mergeOne = [&](const Str &rawCandidateId, const Str &label, const Str &login, int region,
+                        const Str &accDir) {
+        int idx = findExistingByIdOrLabel(sum.mergedAccounts, rawCandidateId);
         if (idx >= 0) {
-            if (importSessionDirectory(accDir, id)) {
+            // Never silently overwrite an existing usable snapshot during import (H-02).
+            const Str &existingId = sum.mergedAccounts[idx].id;
+            if (!hasUsableSnapshot(existingId) && importSessionDirectory(accDir, existingId)) {
                 ++sum.snapshots;
                 ++sum.updated;
             }
@@ -375,6 +453,11 @@ inline ImportSummary importFromDirectory(const Str &rawDir, const std::vector<Pr
         }
         if ((int)sum.mergedAccounts.size() >= MAX_ACCOUNTS) {
             return;
+        }
+        // Guard against NTFS case-alias or orphan session directory collisions.
+        Str id = lower(rawCandidateId);
+        if (!validId(id) || dirExists(sessionDirFor(id))) {
+            id = generateAccountId();
         }
         Profile p;
         p.id = id;
@@ -387,18 +470,18 @@ inline ImportSummary importFromDirectory(const Str &rawDir, const std::vector<Pr
         }
         sum.mergedAccounts.push_back(p);
         ++sum.added;
-        if (importSessionDirectory(accDir, p.id)) {
+        if (!accDir.empty() && importSessionDirectory(accDir, p.id)) {
             ++sum.snapshots;
         }
     };
 
-    // Format 1: accounts.json / battletags.json (+ optional per-account subfolders)
+    // Format 1: accounts.json / battletags.json (+ optional per-account direct subdirectories)
     Str listJsonPath =
         fileExists(dir + L"\\accounts.json") ? (dir + L"\\accounts.json") : (dir + L"\\battletags.json");
-    if (fileExists(listJsonPath)) {
+    if (fileExists(listJsonPath) && !isReparsePoint(listJsonPath)) {
         std::string rawJson;
         Json parsed;
-        if (readAllBytes(listJsonPath, rawJson) && Json::parse(rawJson, parsed)) {
+        if (readAllBytesLimited(listJsonPath, rawJson, 2 * 1024 * 1024) && Json::parse(rawJson, parsed)) {
             auto pickStr = [](const Json &obj, std::initializer_list<const char *> keys) -> Str {
                 for (const char *k : keys) {
                     if (const auto *n = obj.find(k); n && n->isString() && !n->sval.empty()) {
@@ -424,7 +507,7 @@ inline ImportSummary importFromDirectory(const Str &rawDir, const std::vector<Pr
                     if (remark.empty()) {
                         remark = !user.empty() ? user : L"导入账号";
                     }
-                    Str accDir = dir + L"\\" + rawId;
+                    Str accDir = resolveDirectChildDir(dir, rawId);
                     int reg = -1;
                     Str regStr = pickStr(item, {"Region", "region"});
                     if (!regStr.empty()) {
@@ -436,7 +519,7 @@ inline ImportSummary importFromDirectory(const Str &rawDir, const std::vector<Pr
                         }
                         reg = mapRegionCode(asciiReg);
                     }
-                    if (reg < 0) {
+                    if (reg < 0 && !accDir.empty()) {
                         reg = inferRegionFromAccountDir(accDir);
                     }
                     Str importId = makeSafeImportId(L"imp_", rawId);
@@ -448,7 +531,6 @@ inline ImportSummary importFromDirectory(const Str &rawDir, const std::vector<Pr
                 sum.error = L"账号已全部存在，无需重复导入";
                 return sum;
             } else if (parsed.isObject()) {
-                // Map format: { "email@example.com": "BattleTag#1234", ... }
                 for (const auto &kv : parsed.obj) {
                     if (!kv.second.isString()) {
                         continue;
@@ -457,7 +539,8 @@ inline ImportSummary importFromDirectory(const Str &rawDir, const std::vector<Pr
                     Str remark = utf8ToWide(kv.second.sval);
                     Str importId =
                         makeSafeImportId(L"imp_", legacyId(remark, user, 0, sum.mergedAccounts.size()));
-                    mergeOne(importId, remark, user, 0, dir + L"\\" + user);
+                    Str accDir = resolveDirectChildDir(dir, user);
+                    mergeOne(importId, remark, user, 0, accDir);
                 }
                 if (sum.added > 0 || sum.updated > 0) {
                     return sum;
@@ -469,21 +552,27 @@ inline ImportSummary importFromDirectory(const Str &rawDir, const std::vector<Pr
     }
 
     // Format 2: StarDockBN backup folder (profiles.dat + sessions\)
-    if (fileExists(dir + L"\\profiles.dat")) {
+    Str profilesPath = dir + L"\\profiles.dat";
+    if (fileExists(profilesPath) && !isReparsePoint(profilesPath)) {
         std::string enc;
-        if (readAllBytes(dir + L"\\profiles.dat", enc) && !enc.empty()) {
+        if (readAllBytesLimited(profilesPath, enc, 262144) && !enc.empty()) {
             DATA_BLOB src{(DWORD)enc.size(), (BYTE *)enc.data()}, dst{};
             if (CryptUnprotectData(&src, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN,
                                    &dst)) {
-                Str buf((wchar_t *)dst.pbData, dst.cbData / sizeof(wchar_t));
+                bool ok = false;
+                Model tmp;
+                if (dst.cbData % sizeof(wchar_t) == 0) {
+                    Str buf((wchar_t *)dst.pbData, dst.cbData / sizeof(wchar_t));
+                    ok = decode(buf, tmp);
+                    SecureZeroMemory(buf.data(), buf.size() * sizeof(wchar_t));
+                }
                 SecureZeroMemory(dst.pbData, dst.cbData);
                 LocalFree(dst.pbData);
-                Model tmp;
-                bool ok = dst.cbData % sizeof(wchar_t) == 0 && decode(buf, tmp);
-                SecureZeroMemory(buf.data(), buf.size() * sizeof(wchar_t));
                 if (ok) {
+                    Str sessRoot = resolveDirectChildDir(dir, L"sessions");
                     for (const auto &p : tmp.accounts) {
-                        mergeOne(p.id, p.label, p.login, p.region, dir + L"\\sessions\\" + p.id);
+                        Str accDir = sessRoot.empty() ? Str() : resolveDirectChildDir(sessRoot, p.id);
+                        mergeOne(p.id, p.label, p.login, p.region, accDir);
                     }
                     if (sum.added > 0 || sum.updated > 0) {
                         return sum;
@@ -496,7 +585,7 @@ inline ImportSummary importFromDirectory(const Str &rawDir, const std::vector<Pr
     }
 
     // Format 3: Single account directory containing Battle.net.config directly
-    if (fileExists(dir + L"\\Battle.net.config")) {
+    if (fileExists(dir + L"\\Battle.net.config") && !isReparsePoint(dir + L"\\Battle.net.config")) {
         auto slash = dir.find_last_of(L"\\/");
         Str folderName = slash == Str::npos ? L"导入账号" : dir.substr(slash + 1);
         Str importId = makeSafeImportId(L"imp_", folderName);
@@ -508,18 +597,20 @@ inline ImportSummary importFromDirectory(const Str &rawDir, const std::vector<Pr
         return sum;
     }
 
-    // Format 4: Generic folder whose subdirectories each contain Battle.net.config
+    // Format 4: Generic folder whose direct non-reparse-point subdirectories contain Battle.net.config
     WIN32_FIND_DATAW fd{};
     HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
     if (h != INVALID_HANDLE_VALUE) {
         do {
-            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || !wcscmp(fd.cFileName, L".") ||
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+                (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) || !wcscmp(fd.cFileName, L".") ||
                 !wcscmp(fd.cFileName, L"..")) {
                 continue;
             }
-            Str sub = dir + L"\\" + fd.cFileName;
-            if (fileExists(sub + L"\\Battle.net.config")) {
-                Str name = fd.cFileName;
+            Str name = fd.cFileName;
+            Str sub = resolveDirectChildDir(dir, name);
+            if (!sub.empty() && fileExists(sub + L"\\Battle.net.config") &&
+                !isReparsePoint(sub + L"\\Battle.net.config")) {
                 Str importId = makeSafeImportId(L"imp_", name);
                 mergeOne(importId, name, L"", inferRegionFromAccountDir(sub), sub);
             }
@@ -531,30 +622,6 @@ inline ImportSummary importFromDirectory(const Str &rawDir, const std::vector<Pr
         sum.error = L"未在该目录发现可导入的账号数据";
     }
     return sum;
-}
-
-inline ImportSummary autoImportLocalData(const std::vector<Profile> &existing) {
-    auto dirs = discoverLocalSwitcherDataDirs();
-    if (dirs.empty()) {
-        ImportSummary s;
-        s.mergedAccounts = existing;
-        s.error = L"未自动检测到本机已有数据，请点下方手动选目录";
-        return s;
-    }
-    ImportSummary total;
-    total.mergedAccounts = existing;
-    total.sourceUsed = dirs[0];
-    for (const auto &d : dirs) {
-        auto r = importFromDirectory(d, total.mergedAccounts);
-        total.mergedAccounts = std::move(r.mergedAccounts);
-        total.added += r.added;
-        total.updated += r.updated;
-        total.snapshots += r.snapshots;
-    }
-    if (total.added == 0 && total.updated == 0) {
-        total.error = L"本机已有账号已全部导入，无需重复操作";
-    }
-    return total;
 }
 
 } // namespace star

@@ -87,7 +87,7 @@ inline Str legacyId(const Str &label, const Str &login, int region, size_t idx) 
 }
 
 inline bool validLogin(const Str &s) {
-    return s.size() <= 160 && clean(s);
+    return s.size() <= 160 && clean(s) && s.find(L',') == Str::npos;
 }
 
 inline bool valid(const Profile &p) {
@@ -141,13 +141,14 @@ enum Action {
     HideFloat,
     GuideOk,
     GuideClose,
-    Filter = 20,     // 20 = All, 21..24 = CN/AS/US/EU
-    Row = 30,        // 30..33
-    More = 40,       // 40..43
-    EditRegion = 50, // 50..53
-    Art = 60,        // 60..64
-    NewRegion = 70   // 70..73
+    Filter = 100,     // 100 = All, 101..104 = CN/AS/US/EU
+    Row = 110,        // 110..113
+    More = 120,       // 120..123
+    EditRegion = 130, // 130..133
+    Art = 140,        // 140..144
+    NewRegion = 150   // 150..153
 };
+static_assert(GuideClose < Filter, "Action enum IDs must not overlap");
 
 struct Box {
     int x = 0, y = 0, w = 0, h = 0;
@@ -360,6 +361,7 @@ inline bool decode(const Str &buf, Model &m) {
             pos = nl + 1;
         }
         std::vector<Profile> records;
+        std::vector<Str> seenIds;
         while (pos < buf.size()) {
             size_t nl = buf.find(L'\n', pos);
             if (nl == Str::npos) {
@@ -382,6 +384,13 @@ inline bool decode(const Str &buf, Model &m) {
             if (!valid(p) || records.size() >= MAX_ACCOUNTS) {
                 return false;
             }
+            Str lowId = lower(p.id);
+            for (const auto &seen : seenIds) {
+                if (seen == lowId) {
+                    return false;
+                }
+            }
+            seenIds.push_back(std::move(lowId));
             records.push_back(std::move(p));
         }
         m.accounts.swap(records);
@@ -427,13 +436,17 @@ struct Place {
 inline Place placeSingle(Rect a, Rect work, float dpi, bool folded, bool expanded) {
     auto px = [&](int n) { return (int)std::lround(n * dpi); };
     int gap = px(10), margin = px(5);
-    const bool fitsRight = a.r + gap + px(PANEL_W) <= work.r - margin;
-    const bool fitsLeft = !fitsRight && (a.l - gap - px(PANEL_W) >= work.l + margin);
+    float panelScale = min(dpi, min((work.height() - margin * 2) / (float)PANEL_H,
+                                    (work.width() - margin * 2) / (float)PANEL_W));
+    int panelW = (int)std::lround(PANEL_W * panelScale);
+    const bool fitsRight = a.r + gap + panelW <= work.r - margin;
+    const bool fitsLeft = !fitsRight && (a.l - gap - panelW >= work.l + margin);
     const bool fitsOutside = fitsRight || fitsLeft;
     bool tab = folded || (!fitsOutside && !expanded);
     int dw = tab ? TAB_W : PANEL_W, dh = tab ? TAB_H : PANEL_H;
-    float scale =
-        min(dpi, min((work.height() - margin * 2) / (float)dh, (work.width() - margin * 2) / (float)dw));
+    float scale = tab ? min(dpi, min((work.height() - margin * 2) / (float)dh,
+                                     (work.width() - margin * 2) / (float)dw))
+                      : panelScale;
     int w = (int)std::lround(dw * scale), h = (int)std::lround(dh * scale);
     bool onLeft = fitsLeft && !tab;
     int x = onLeft ? a.l - gap - w : fitsRight ? (tab ? a.r + gap : a.r + gap) : a.r - w - margin;

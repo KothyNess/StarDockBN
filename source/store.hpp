@@ -1,5 +1,6 @@
 #pragma once
 #include <oleauto.h>
+#include <sddl.h>
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <taskschd.h>
@@ -36,12 +37,48 @@ inline Str generateAccountId() {
     return out;
 }
 
+inline void applyPrivateUserDacl(const Str &dir) {
+    if (dir.empty()) {
+        return;
+    }
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
+        return;
+    }
+    DWORD need = 0;
+    GetTokenInformation(tok, TokenUser, nullptr, 0, &need);
+    if (need > 0 && need < 4096) {
+        std::vector<BYTE> buf(need);
+        if (GetTokenInformation(tok, TokenUser, buf.data(), need, &need)) {
+            auto *tu = (TOKEN_USER *)buf.data();
+            LPWSTR sidStr = nullptr;
+            if (ConvertSidToStringSidW(tu->User.Sid, &sidStr) && sidStr) {
+                Str sddl = L"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + Str(sidStr) + L")";
+                PSECURITY_DESCRIPTOR sd = nullptr;
+                if (ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd,
+                                                                       nullptr) &&
+                    sd) {
+                    SetFileSecurityW(dir.c_str(), DACL_SECURITY_INFORMATION, sd);
+                    LocalFree(sd);
+                }
+                LocalFree(sidStr);
+            }
+        }
+    }
+    CloseHandle(tok);
+}
+
 inline bool writeAccounts(const std::vector<Profile> &a, const Str &activeId = L"") {
     Str dir = storagePath();
     if (dir.empty() || (!CreateDirectoryW(dir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)) {
         return false;
     }
-    Str path = dir + L"\\profiles.dat", tmp = path + L".new", buf;
+    applyPrivateUserDacl(dir);
+    static uint32_t seq = 0;
+    Str path = dir + L"\\profiles.dat";
+    Str tmp = path + L".tmp." + std::to_wstring(GetCurrentProcessId()) + L"." +
+              std::to_wstring(GetTickCount64()) + L"." + std::to_wstring(++seq);
+    Str buf;
     if (!encode(a, activeId, buf)) {
         return false;
     }
@@ -62,6 +99,12 @@ inline bool writeAccounts(const std::vector<Profile> &a, const Str &activeId = L
     }
     LocalFree(dst.pbData);
     if (ok) {
+        // Keep a rolling backup of the previous valid profiles.dat before replacing
+        DWORD oldAttr = GetFileAttributesW(path.c_str());
+        if (oldAttr != INVALID_FILE_ATTRIBUTES && !(oldAttr & FILE_ATTRIBUTE_DIRECTORY) &&
+            !(oldAttr & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            CopyFileW(path.c_str(), (path + L".bak").c_str(), FALSE);
+        }
         ok = MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH | MOVEFILE_REPLACE_EXISTING);
     }
     if (!ok) {
@@ -70,17 +113,14 @@ inline bool writeAccounts(const std::vector<Profile> &a, const Str &activeId = L
     return ok;
 }
 
-inline bool readAccounts(Model &m) {
-    Str dir = storagePath();
-    if (dir.empty()) {
-        return false;
-    }
-    Str path = dir + L"\\profiles.dat";
+inline bool readAccountsFromFile(const Str &path, Model &m, bool &notFound) {
+    notFound = false;
     HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                            FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) {
         DWORD err = GetLastError();
-        return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND;
+        notFound = (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND);
+        return false;
     }
     LARGE_INTEGER len{};
     if (!GetFileSizeEx(f, &len) || len.QuadPart < 1 || len.QuadPart > 262144) {
@@ -98,12 +138,33 @@ inline bool readAccounts(Model &m) {
     if (!CryptUnprotectData(&src, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &dst)) {
         return false;
     }
-    Str buf((wchar_t *)dst.pbData, dst.cbData / sizeof(wchar_t));
+    bool validFile = false;
+    if (dst.cbData % sizeof(wchar_t) == 0) {
+        Str buf((wchar_t *)dst.pbData, dst.cbData / sizeof(wchar_t));
+        validFile = decode(buf, m);
+        SecureZeroMemory(buf.data(), buf.size() * sizeof(wchar_t));
+    }
     SecureZeroMemory(dst.pbData, dst.cbData);
     LocalFree(dst.pbData);
-    bool validFile = dst.cbData % sizeof(wchar_t) == 0 && decode(buf, m);
-    SecureZeroMemory(buf.data(), buf.size() * sizeof(wchar_t));
     return validFile;
+}
+
+inline bool readAccounts(Model &m) {
+    Str dir = storagePath();
+    if (dir.empty()) {
+        return false;
+    }
+    Str path = dir + L"\\profiles.dat";
+    bool notFound = false;
+    if (readAccountsFromFile(path, m, notFound)) {
+        return true;
+    }
+    if (notFound) {
+        return true;
+    }
+    // Primary file exists but failed to read/decrypt; try rolling backup without overwriting original
+    bool bakMissing = false;
+    return readAccountsFromFile(path + L".bak", m, bakMissing);
 }
 
 constexpr auto RUNKEY = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -158,6 +219,15 @@ inline void setGuideSeen(bool seen) {
     writePrefDword(L"GuideSeen", seen ? 1u : 0u);
 }
 
+inline bool autoUpdateEnabled() {
+    DWORD v = 1;
+    return !readPrefDword(L"AutoUpdate", v) || v != 0;
+}
+
+inline void setAutoUpdate(bool on) {
+    writePrefDword(L"AutoUpdate", on ? 1u : 0u);
+}
+
 inline Str exePath() {
     wchar_t name[2048]{};
     DWORD n = GetModuleFileNameW(nullptr, name, 2048);
@@ -187,6 +257,13 @@ inline bool isStartupApprovedDisabled() {
     DWORD sz = sizeof(buf);
     if (RegGetValueW(HKEY_CURRENT_USER, APPROVED_RUNKEY, START_NAME, RRF_RT_REG_BINARY, nullptr, buf, &sz) ==
             ERROR_SUCCESS &&
+        sz >= 1) {
+        return (buf[0] & 1u) != 0;
+    }
+    // Also honor Task Manager disable flag for the StartupFolder fallback shortcut
+    sz = sizeof(buf);
+    if (RegGetValueW(HKEY_CURRENT_USER, APPROVED_STARTUPKEY, START_LNK_NAME, RRF_RT_REG_BINARY, nullptr, buf,
+                     &sz) == ERROR_SUCCESS &&
         sz >= 1) {
         return (buf[0] & 1u) != 0;
     }
@@ -521,8 +598,11 @@ inline bool setStart(bool on) {
     setStartupApprovedState(false);
     bool taskCleared = setStartTask(false, curExe, curDir);
     bool lnkCleared = setStartupShortcut(false, curExe, curDir);
-    writePrefDword(L"AutoStart", 0u);
-    return regCleared && (taskCleared || lnkCleared);
+    bool ok = regCleared && taskCleared && lnkCleared;
+    if (ok) {
+        writePrefDword(L"AutoStart", 0u);
+    }
+    return ok;
 }
 
 // Self-heals stale paths or upgrades legacy Run-only entries to the fast logon task + Run pair.
