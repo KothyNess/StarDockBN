@@ -16,15 +16,24 @@
 #include <memory>
 #include "graphics.hpp"
 #include "importer.hpp"
+#include "updater.hpp"
 
 namespace star {
+
+constexpr const char *APP_VERSION = "0.5.1";
+constexpr wchar_t APP_VERSION_W[] = L"0.5.1";
 
 constexpr UINT WM_SYNC = WM_APP + 1;
 constexpr UINT WM_TRAY = WM_APP + 2;
 constexpr UINT WM_OP_PROGRESS = WM_APP + 3;
 constexpr UINT WM_OP_DONE = WM_APP + 4;
+constexpr UINT WM_WAKE_INSTANCE = WM_APP + 5;
+constexpr UINT WM_UPDATE_DONE = WM_APP + 6;
 
-constexpr UINT_PTR WATCH = 1, NOTE = 3, WARNING = 5, ANIM = 8, LAUNCH_TMO = 9;
+constexpr UINT_PTR WATCH = 1, NOTE = 3, WARNING = 5, ANIM = 8, LAUNCH_TMO = 9, TRAY_RETRY = 10,
+                   ACCOUNT_RETRY = 11, UPDATE_TIMER = 12;
+constexpr UINT UPDATE_FIRST_DELAY_MS = 12000;
+constexpr UINT UPDATE_PERIOD_MS = 6u * 60u * 60u * 1000u;
 constexpr wchar_t PanelClass[] = L"StarDockBN.Dock.1", HubClass[] = L"StarDockBN.Hub.1",
                   GuideClass[] = L"StarDockBN.Guide.1";
 
@@ -38,7 +47,19 @@ Model model;
 NOTIFYICONDATAW tray{};
 UINT shellRestart{};
 bool paused = false, showFloat = true, launching = false, syncPending = false;
+bool trayAdded = false, autostartLaunch = false;
+int trayRetries = 0, accountRetries = 0;
 DWORD targetPID = 0;
+
+struct UpdateState {
+    bool checking = false;
+    bool checked = false;
+    bool networkOk = false;
+    bool hasUpdate = false;
+    Str latestTag;
+    Str releaseUrl;
+};
+UpdateState updateState;
 
 struct AnimState {
     bool active = false;
@@ -107,7 +128,67 @@ void warn(Str msg) {
     refresh();
 }
 
+void refreshTrayTip() {
+    Str tip = Str(L"星渡 · 战网账号侧栏 ") + APP_VERSION_W;
+    if (updateState.hasUpdate && !updateState.latestTag.empty()) {
+        tip += L" (发现新版本 " + updateState.latestTag + L") | 右键查看更新";
+    } else {
+        tip += L" | 右键快速切换或显示浮框";
+    }
+    lstrcpynW(tray.szTip, tip.c_str(), 128);
+    if (trayAdded && hub) {
+        Shell_NotifyIconW(NIM_MODIFY, &tray);
+    }
+}
+
+DWORD WINAPI updateWorkerThread(void *raw) {
+    HWND owner = (HWND)raw;
+    auto *res = new UpdateResult(checkLatestRelease(APP_VERSION));
+    if (!PostMessageW(owner, WM_UPDATE_DONE, 0, (LPARAM)res)) {
+        delete res;
+    }
+    return 0;
+}
+
+void beginUpdateCheck() {
+    if (updateState.checking || !hub) {
+        return;
+    }
+    updateState.checking = true;
+    HANDLE h = CreateThread(nullptr, 0, updateWorkerThread, hub, 0, nullptr);
+    if (h) {
+        CloseHandle(h);
+    } else {
+        updateState.checking = false;
+    }
+}
+
+void ensureTrayIcon(bool forceVerify = false) {
+    if (!hub) {
+        return;
+    }
+    if (trayAdded && forceVerify) {
+        if (Shell_NotifyIconW(NIM_MODIFY, &tray)) {
+            return;
+        }
+        trayAdded = false;
+    }
+    if (!trayAdded) {
+        if (Shell_NotifyIconW(NIM_ADD, &tray)) {
+            trayAdded = true;
+            trayRetries = 0;
+            KillTimer(hub, TRAY_RETRY);
+        } else if (trayRetries < 60) {
+            ++trayRetries;
+            SetTimer(hub, TRAY_RETRY, 1500, nullptr);
+        } else {
+            KillTimer(hub, TRAY_RETRY);
+        }
+    }
+}
+
 void balloon(const Str &text) {
+    ensureTrayIcon(false);
     auto data = tray;
     data.uFlags = NIF_INFO;
     data.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
@@ -116,13 +197,23 @@ void balloon(const Str &text) {
     Shell_NotifyIconW(NIM_MODIFY, &data);
 }
 
-void layoutFields(bool rebuild = false) {
-    bool visible = bar.mode == DockMode::Docked && model.page == Page::Edit && !bar.pos.tab && bar.shown;
+void syncActivationStyle() {
+    if (!bar.hwnd) {
+        return;
+    }
+    // Allow direct click activation in Docked and Launcher modes so the panel is immediately
+    // clickable even when Battle.net does not have focus; automatic repositioning still uses SWP_NOACTIVATE.
+    bool allowActivate = bar.shown && bar.mode != DockMode::Animating;
     auto ex = GetWindowLongPtrW(bar.hwnd, GWL_EXSTYLE);
-    auto next = visible ? (ex & ~LONG_PTR(WS_EX_NOACTIVATE)) : (ex | WS_EX_NOACTIVATE);
+    auto next = allowActivate ? (ex & ~LONG_PTR(WS_EX_NOACTIVATE)) : (ex | WS_EX_NOACTIVATE);
     if (ex != next) {
         SetWindowLongPtrW(bar.hwnd, GWL_EXSTYLE, next);
     }
+}
+
+void layoutFields(bool rebuild = false) {
+    bool visible = bar.mode == DockMode::Docked && model.page == Page::Edit && !bar.pos.tab && bar.shown;
+    syncActivationStyle();
     float s = bar.pos.scale;
     auto sc = [s](int n) { return (int)std::lround(n * s); };
     if (visible && (rebuild || !inputFont)) {
@@ -824,7 +915,7 @@ LRESULT CALLBACK dockProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     }
     switch (msg) {
     case WM_MOUSEACTIVATE:
-        return (bar.mode == DockMode::Docked && model.page == Page::Edit) ? MA_ACTIVATE : MA_NOACTIVATE;
+        return bar.mode == DockMode::Animating ? MA_NOACTIVATEANDEAT : MA_ACTIVATE;
     case WM_ERASEBKGND:
         return 1;
     case WM_PAINT:
@@ -906,6 +997,11 @@ LRESULT CALLBACK dockProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DPICHANGED:
     case WM_DISPLAYCHANGE:
     case WM_ACTIVATE:
+        if (LOWORD(wp) != WA_INACTIVE && bar.mode == DockMode::Docked && anchor && IsWindow(anchor) &&
+            IsWindowVisible(anchor) && !IsIconic(anchor)) {
+            SetWindowPos(anchor, bar.hwnd, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        }
         syncSoon();
         break;
     case WM_CLOSE:
@@ -1019,12 +1115,18 @@ bool findBattleNetWindow(BNetMatch &out) {
 
 bool isForegroundFullscreen(HMONITOR mon) {
     HWND fg = GetForegroundWindow();
-    if (!fg || pidOf(fg) == GetCurrentProcessId()) {
+    if (!fg || pidOf(fg) == GetCurrentProcessId() || !IsWindowVisible(fg) || IsIconic(fg)) {
+        return false;
+    }
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(fg, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
         return false;
     }
     wchar_t cls[64]{};
     GetClassNameW(fg, cls, 64);
-    if (!wcscmp(cls, L"Progman") || !wcscmp(cls, L"WorkerW") || !wcscmp(cls, L"Shell_TrayWnd")) {
+    if (!wcscmp(cls, L"Progman") || !wcscmp(cls, L"WorkerW") || !wcscmp(cls, L"Shell_TrayWnd") ||
+        !wcscmp(cls, L"Shell_SecondaryTrayWnd") || !wcscmp(cls, L"NotifyIconOverflowWindow") ||
+        !wcscmp(cls, L"Windows.UI.Core.CoreWindow") || !wcscmp(cls, L"TaskListThumbnailWnd")) {
         return false;
     }
     MONITORINFO mi{};
@@ -1094,7 +1196,7 @@ void applyWindowGeometry(Place p, bool topmost, HWND alignAbove, bool forceRepai
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
         }
         if (alignAbove && IsWindow(alignAbove)) {
-            if (model.page == Page::Edit && GetForegroundWindow() == bar.hwnd) {
+            if (GetForegroundWindow() == bar.hwnd) {
                 flags |= SWP_NOZORDER;
             } else {
                 HWND prev = GetWindow(alignAbove, GW_HWNDPREV);
@@ -1109,6 +1211,7 @@ void applyWindowGeometry(Place p, bool topmost, HWND alignAbove, bool forceRepai
         }
     }
 
+    syncActivationStyle();
     SetWindowPos(bar.hwnd, insertAfter, p.x, p.y, p.w, p.h, flags);
     if (shape || reveal || forceRepaint) {
         layoutFields(shape);
@@ -1214,6 +1317,7 @@ void stepAnimation() {
         KillTimer(hub, ANIM);
         bar.anim.active = false;
         bar.mode = bar.anim.toDocked ? DockMode::Docked : DockMode::Launcher;
+        syncActivationStyle();
         syncSoon();
     }
 }
@@ -1437,7 +1541,11 @@ void openGuide() {
 void trayMenu() {
     HMENU menu = CreatePopupMenu();
     bool start = startEnabled();
-    AppendMenuW(menu, MF_STRING | MF_DISABLED, 10, L"星渡  ·  战网账号侧栏   0.5");
+    AppendMenuW(menu, MF_STRING | MF_DISABLED, 10, (Str(L"星渡  ·  战网账号侧栏   ") + APP_VERSION_W).c_str());
+    if (updateState.hasUpdate && !updateState.latestTag.empty()) {
+        Str upText = L"● 发现新版本 " + updateState.latestTag + L"（点击前往下载）";
+        AppendMenuW(menu, MF_STRING, 11, upText.c_str());
+    }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, 7, L"启动战网");
     if (!model.accounts.empty() && !model.busy) {
@@ -1473,6 +1581,17 @@ void trayMenu() {
     AppendMenuW(menu, MF_STRING, 2, L"展开账号侧栏");
     AppendMenuW(menu, MF_STRING | (start ? MF_CHECKED : 0), 3, L"登录 Windows 时启动");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    if (updateState.checking) {
+        AppendMenuW(menu, MF_STRING | MF_DISABLED, 12, L"正在检查更新…");
+    } else if (updateState.hasUpdate && !updateState.latestTag.empty()) {
+        AppendMenuW(menu, MF_STRING, 12, L"重新检查更新");
+    } else if (updateState.checked && updateState.networkOk) {
+        AppendMenuW(menu, MF_STRING, 12, L"检查更新（已是最新）");
+    } else if (updateState.checked && !updateState.networkOk) {
+        AppendMenuW(menu, MF_STRING, 12, L"检查更新（暂未连上，点此重试）");
+    } else {
+        AppendMenuW(menu, MF_STRING, 12, L"检查更新");
+    }
     AppendMenuW(menu, MF_STRING, 9, L"使用说明");
     AppendMenuW(menu, MF_STRING, 4, L"退出星渡");
 
@@ -1523,6 +1642,16 @@ void trayMenu() {
     if (id == 3 && !setStart(!start)) {
         MessageBoxW(hub, L"无法更改登录启动设置。", L"星渡", MB_ICONWARNING);
     }
+    if (id == 11) {
+        Str url = updateState.releaseUrl.empty() ? utf8ToWideUpdate(UPDATE_FALLBACK_URL)
+                                                 : updateState.releaseUrl;
+        ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        return;
+    }
+    if (id == 12) {
+        beginUpdateCheck();
+        return;
+    }
     if (id == 9) {
         openGuide();
         return;
@@ -1536,10 +1665,30 @@ void trayMenu() {
 
 LRESULT CALLBACK hubProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     if (shellRestart && msg == shellRestart) {
-        Shell_NotifyIconW(NIM_ADD, &tray);
+        trayAdded = false;
+        trayRetries = 0;
+        ensureTrayIcon(false);
+        syncSoon();
         return 0;
     }
     switch (msg) {
+    case WM_WAKE_INSTANCE:
+        ensureTrayIcon(true);
+        paused = false;
+        bar.fold = false;
+        bar.expanded = true;
+        syncSoon();
+        if (!showFloat) {
+            BNetMatch live;
+            if (!findBattleNetWindow(live)) {
+                balloon(L"星渡已在右下角托盘运行，右键托盘图标可快速切换或显示浮框");
+            }
+        }
+        return 0;
+    case WM_DISPLAYCHANGE:
+    case WM_SETTINGCHANGE:
+        syncSoon();
+        return 0;
     case WM_TRAY:
         if (lp == WM_LBUTTONDBLCLK) {
             paused = false;
@@ -1599,6 +1748,21 @@ LRESULT CALLBACK hubProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         syncSoon();
         return 0;
     }
+    case WM_UPDATE_DONE: {
+        std::unique_ptr<UpdateResult> res((UpdateResult *)lp);
+        updateState.checking = false;
+        updateState.checked = true;
+        if (res && res->networkOk) {
+            updateState.networkOk = true;
+            updateState.hasUpdate = res->hasUpdate;
+            updateState.latestTag = res->latestTag;
+            updateState.releaseUrl = res->releaseUrl;
+        } else {
+            updateState.networkOk = false;
+        }
+        refreshTrayTip();
+        return 0;
+    }
     case WM_TIMER:
         switch (wp) {
         case ANIM:
@@ -1623,11 +1787,40 @@ LRESULT CALLBACK hubProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             KillTimer(hub, WARNING);
             refresh();
             break;
+        case TRAY_RETRY:
+            ensureTrayIcon(false);
+            if (trayAdded) {
+                syncSoon();
+            }
+            break;
+        case ACCOUNT_RETRY:
+            if (model.locked && accountRetries < 5) {
+                ++accountRetries;
+                model.locked = !readAccounts(model);
+                if (!model.locked) {
+                    refreshSnapshotFlags(model);
+                    KillTimer(hub, ACCOUNT_RETRY);
+                    refresh();
+                }
+            } else {
+                KillTimer(hub, ACCOUNT_RETRY);
+            }
+            break;
+        case UPDATE_TIMER:
+            SetTimer(hub, UPDATE_TIMER, UPDATE_PERIOD_MS, nullptr);
+            beginUpdateCheck();
+            break;
         }
         return 0;
     case WM_DESTROY:
         KillTimer(hub, ANIM);
-        Shell_NotifyIconW(NIM_DELETE, &tray);
+        KillTimer(hub, TRAY_RETRY);
+        KillTimer(hub, ACCOUNT_RETRY);
+        KillTimer(hub, UPDATE_TIMER);
+        if (trayAdded) {
+            Shell_NotifyIconW(NIM_DELETE, &tray);
+            trayAdded = false;
+        }
         PostQuitMessage(0);
         return 0;
     }
@@ -1677,6 +1870,11 @@ int run() {
     }
     model.locked = !readAccounts(model);
     refreshSnapshotFlags(model);
+    if (model.locked && autostartLaunch) {
+        accountRetries = 0;
+        SetTimer(hub, ACCOUNT_RETRY, 2000, nullptr);
+    }
+    reconcileAutostart();
     showFloat = showFloatEnabled();
     bar.hasFloatPos = loadFloatPos(bar.floatX, bar.floatY);
 
@@ -1687,16 +1885,17 @@ int run() {
     tray.uCallbackMessage = WM_TRAY;
     tray.hIcon = (HICON)LoadImageW(app, MAKEINTRESOURCEW(101), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
                                    GetSystemMetrics(SM_CYSMICON), LR_SHARED);
-    lstrcpynW(tray.szTip, L"星渡 · 战网账号侧栏 0.5 | 右键快速切换或显示浮框", 128);
-    Shell_NotifyIconW(NIM_ADD, &tray);
+    refreshTrayTip();
     shellRestart = RegisterWindowMessageW(L"TaskbarCreated");
+    ensureTrayIcon(false);
     foregroundHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, notify, 0, 0,
                                      WINEVENT_OUTOFCONTEXT);
     minimizeHook = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, nullptr, notify, 0,
                                    0, WINEVENT_OUTOFCONTEXT);
     SetTimer(hub, WATCH, 450, nullptr);
+    SetTimer(hub, UPDATE_TIMER, UPDATE_FIRST_DELAY_MS, nullptr);
     syncSoon();
-    if (!guideSeen()) {
+    if (!guideSeen() && !autostartLaunch) {
         openGuide();
     }
 
@@ -1749,13 +1948,27 @@ int run() {
 }
 } // namespace star
 
-int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
+int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR cmd, int) {
+    bool isAutostart = cmd && star::hasAutostartArg(cmd);
+    if (isAutostart && star::isStartupApprovedDisabled()) {
+        return 0;
+    }
     HANDLE lock = CreateMutexW(nullptr, FALSE, L"Local\\StarDockBN.single.1");
     if (!lock || GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (!isAutostart) {
+            if (HWND existing = FindWindowW(star::HubClass, nullptr)) {
+                PostMessageW(existing, star::WM_WAKE_INSTANCE, 0, 0);
+            }
+        }
         if (lock) {
             CloseHandle(lock);
         }
         return 0;
+    }
+    star::autostartLaunch = isAutostart;
+    star::Str dir = star::exeDir();
+    if (!dir.empty()) {
+        SetCurrentDirectoryW(dir.c_str());
     }
     star::app = h;
     HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);

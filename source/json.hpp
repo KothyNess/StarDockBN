@@ -39,6 +39,7 @@ struct Json {
     bool isObject() const { return type == Type::Object; }
     bool isArray() const { return type == Type::Array; }
     bool isString() const { return type == Type::String; }
+    bool isBool() const { return type == Type::Bool; }
 
     Json *find(std::string_view key) {
         if (type != Type::Object) {

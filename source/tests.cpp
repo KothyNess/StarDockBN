@@ -70,6 +70,27 @@ int main() {
     assert(parsedAsia.find("Games")->find("hs_beta") != nullptr);
     assert(parsedAsia.find("5a61123b37cafce1")->find("Services")->find("LastLoginRegion")->sval == "KR");
 
+    // 2b. Autostart command-line & path normalization checks
+    assert(samePath(extractCommandExe(L"\"C:\\Users\\Demo\\StarDockBN.exe\" --autostart"),
+                    L"c:/Users/Demo/StarDockBN.exe"));
+    assert(samePath(extractCommandExe(L"C:\\Program Files\\Star Dock\\StarDockBN.exe --autostart"),
+                    L"C:\\Program Files\\Star Dock\\StarDockBN.exe"));
+    assert(hasAutostartArg(L"--autostart"));
+    assert(hasAutostartArg(L"\"C:\\Path\\StarDockBN.exe\" --AutoStart"));
+    assert(!hasAutostartArg(L"\"C:\\Path\\StarDockBN.exe\" --other"));
+    assert(!hasAutostartArg(L""));
+
+    // 2c. Semantic version & GitHub update URL checks
+    assert(isNewerVersion("0.5.1", "v0.5.2"));
+    assert(isNewerVersion("0.5.1", "v0.6.0"));
+    assert(isNewerVersion("0.5.1", "1.0.0"));
+    assert(!isNewerVersion("0.5.1", "v0.5.1"));
+    assert(!isNewerVersion("0.5.1", "v0.5.0"));
+    assert(!isNewerVersion("0.5.1", "invalid"));
+    assert(isSafeReleaseUrl("https://github.com/KothyNess/StarDockBN/releases/tag/v0.5.2",
+                            "https://github.com/KothyNess/StarDockBN/"));
+    assert(!isSafeReleaseUrl("https://evil.example/v0.5.2", "https://github.com/KothyNess/StarDockBN/"));
+
     // 3. Profile model, filtering, v1/v2 serialization
     Model legacy;
     assert(decode(L"StarDock/1\n大号\tdemo@example.com\t0\t1\n小号\talt@example.org\t2\t3\n", legacy));
